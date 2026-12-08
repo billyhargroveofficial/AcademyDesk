@@ -56,12 +56,28 @@ final class InfiniteCanvasView: NSView {
             needsDisplay = true
         }
     }
-    var penWidth: Double = 2.5
-    var inkColor: InkColorID = .primary
-    var eraserKind: EraserKind = .object
+    var penWidth: Double = 2.5 {
+        didSet {
+            guard penWidth != oldValue else { return }
+            invalidateCursor()
+        }
+    }
+    var inkColor: InkColorID = .primary {
+        didSet {
+            guard inkColor != oldValue else { return }
+            invalidateCursor()
+        }
+    }
+    var eraserKind: EraserKind = .object {
+        didSet {
+            guard eraserKind != oldValue else { return }
+            invalidateCursor()
+        }
+    }
     var isDarkMode: Bool = true {
         didSet {
             invalidateBackingCache()
+            invalidateCursor()
             needsDisplay = true
         }
     }
@@ -332,6 +348,7 @@ final class InfiniteCanvasView: NSView {
         let factor = targetZoom / document.camera.zoom
         document.camera.zoomAt(screenPoint: mid, viewportSize: bounds.size, factor: factor)
         invalidateBackingCache()
+        invalidateCursor()
         onCameraChanged?(document.camera)
         onDocumentChanged?()
         needsDisplay = true
@@ -341,6 +358,7 @@ final class InfiniteCanvasView: NSView {
         let anchor = screenPoint ?? CGPoint(x: bounds.midX, y: bounds.midY)
         document.camera.zoomAt(screenPoint: anchor, viewportSize: bounds.size, factor: factor)
         invalidateBackingCache()
+        invalidateCursor()
         onCameraChanged?(document.camera)
         onDocumentChanged?()
         needsDisplay = true
@@ -349,6 +367,7 @@ final class InfiniteCanvasView: NSView {
     func resetZoomAndCenter() {
         document.camera = CanvasCamera(center: .zero, zoom: 1.0)
         invalidateBackingCache()
+        invalidateCursor()
         onCameraChanged?(document.camera)
         onDocumentChanged?()
         needsDisplay = true
@@ -848,6 +867,7 @@ final class InfiniteCanvasView: NSView {
 
         case .select:
             handleSelectMouseDown(screenPt: pt, worldPt: worldPt)
+            invalidateCursor()
 
         case .hand:
             break
@@ -963,6 +983,7 @@ final class InfiniteCanvasView: NSView {
 
         case .marqueeSelect:
             gesture = .idle
+            invalidateCursor()
             needsDisplay = true
 
         case .movingSelection(_, let beforeStrokes, let beforeImages):
@@ -971,6 +992,7 @@ final class InfiniteCanvasView: NSView {
                 registerUndo(oldStrokes: beforeStrokes, oldImages: beforeImages, name: "Перемещение")
                 onDocumentChanged?()
             }
+            invalidateCursor()
             needsDisplay = true
 
         case .resizingImage(_, _, _, _, let beforeImages):
@@ -979,6 +1001,7 @@ final class InfiniteCanvasView: NSView {
                 registerUndo(oldStrokes: document.strokes, oldImages: beforeImages, name: "Размер фрагмента")
                 onDocumentChanged?()
             }
+            invalidateCursor()
             needsDisplay = true
         }
     }
@@ -1153,10 +1176,11 @@ final class InfiniteCanvasView: NSView {
         return rect ?? .zero
     }
 
-    // MARK: - Hit-Tested Cursors (Never Override Floating Islands, WebView Links, Buttons, or Resize Handles!)
+    // MARK: - Hit-Tested Freeform Tool Cursors (Never Override Floating Islands, WebView Links, Buttons, or Resize Handles!)
 
     private var cursorTrackingArea: NSTrackingArea?
     private var isShowingCanvasCursor: Bool = false
+    private var lastAppliedCanvasCursor: NSCursor?
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -1192,47 +1216,94 @@ final class InfiniteCanvasView: NSView {
         return contentView.hitTest(ptInContent) === self
     }
 
-    private func desiredCanvasCursor(windowPoint: NSPoint? = nil) -> NSCursor {
+    /// Exposed internally for deterministic E2E cursor verification across all canvas tools.
+    func desiredCanvasCursor(windowPoint: NSPoint? = nil) -> NSCursor {
         if case .panning = gesture {
             return .closedHand
-        } else if case .resizingImage = gesture {
-            return .crosshair
+        } else if case .movingSelection = gesture {
+            return .closedHand
+        } else if case .resizingImage(_, let corner, _, _, _) = gesture {
+            return CanvasCursorFactory.diagonalResizeCursor(nwse: corner == .topLeft || corner == .bottomRight)
         } else if isReadOnlyPeek || activeTool == .hand || isSpacePanHeld || isF18PanHeld || huion.snapshot.lowerButton {
             return .openHand
-        } else if activeTool == .select {
-            if let win = window, let selID = selectedImageID,
-               let card = document.images.first(where: { $0.id == selID }) {
+        }
+
+        switch activeTool {
+        case .pen:
+            return CanvasCursorFactory.penCursor(
+                color: inkColor,
+                penWidth: penWidth,
+                zoom: document.camera.zoom,
+                isDark: isDarkMode
+            )
+        case .highlighter:
+            return CanvasCursorFactory.highlighterCursor(
+                color: inkColor,
+                zoom: document.camera.zoom,
+                isDark: isDarkMode
+            )
+        case .eraser:
+            return CanvasCursorFactory.eraserCursor(
+                kind: eraserKind,
+                isDark: isDarkMode
+            )
+        case .select:
+            if let win = window {
                 let winPt = windowPoint ?? win.mouseLocationOutsideOfEventStream
                 let ptInSelf = convert(winPt, from: nil)
-                let cardRect = document.camera.worldRectToScreen(card.frame, viewportSize: bounds.size)
-                if hitTestResizeHandle(screenPt: ptInSelf, cardScreenRect: cardRect) != nil {
-                    return .crosshair
+                let worldPt = document.camera.screenToWorld(ptInSelf, viewportSize: bounds.size)
+                if let selID = selectedImageID,
+                   let card = document.images.first(where: { $0.id == selID }) {
+                    let cardRect = document.camera.worldRectToScreen(card.frame, viewportSize: bounds.size)
+                    if let corner = hitTestResizeHandle(screenPt: ptInSelf, cardScreenRect: cardRect) {
+                        return CanvasCursorFactory.diagonalResizeCursor(nwse: corner == .topLeft || corner == .bottomRight)
+                    }
+                    if card.frame.contains(CGPoint(x: worldPt.x, y: worldPt.y)) {
+                        return .openHand
+                    }
+                }
+                if !selectedStrokeIDs.isEmpty {
+                    let unionRect = selectedStrokesBounds()
+                    if unionRect.insetBy(dx: -8 / document.camera.zoom, dy: -8 / document.camera.zoom)
+                        .contains(CGPoint(x: worldPt.x, y: worldPt.y)) {
+                        return .openHand
+                    }
                 }
             }
-            return .arrow
-        } else {
-            return .crosshair
+            return CanvasCursorFactory.lassoCursor()
+        case .hand:
+            return .openHand
         }
     }
 
     private func updateCanvasCursorIfNeeded(windowPoint: NSPoint? = nil) {
         if case .idle = gesture {
             if isPointerDirectlyOverSelf(windowPoint: windowPoint) {
-                desiredCanvasCursor(windowPoint: windowPoint).set()
+                let desired = desiredCanvasCursor(windowPoint: windowPoint)
+                if !isShowingCanvasCursor || lastAppliedCanvasCursor !== desired || NSCursor.current !== desired {
+                    desired.set()
+                    lastAppliedCanvasCursor = desired
+                }
                 isShowingCanvasCursor = true
             } else {
                 releaseCanvasCursorIfShown(windowPoint: windowPoint)
             }
         } else {
-            desiredCanvasCursor(windowPoint: windowPoint).set()
+            let desired = desiredCanvasCursor(windowPoint: windowPoint)
+            if lastAppliedCanvasCursor !== desired || NSCursor.current !== desired {
+                desired.set()
+                lastAppliedCanvasCursor = desired
+            }
             isShowingCanvasCursor = true
         }
     }
 
     private func releaseCanvasCursorIfShown(windowPoint: NSPoint? = nil) {
         guard isShowingCanvasCursor else { return }
+        let applied = lastAppliedCanvasCursor
         isShowingCanvasCursor = false
-        // If another view with its own cursor (e.g. Formula Peek resize handle) is directly under pointer, don't override it!
+        lastAppliedCanvasCursor = nil
+        // If another view with its own cursor (e.g. Formula Peek / island resize handle) is directly under pointer, don't override it!
         if let win = window, let contentView = win.contentView {
             let winPt = windowPoint ?? win.mouseLocationOutsideOfEventStream
             let ptInContent = contentView.convert(winPt, from: nil)
@@ -1241,7 +1312,8 @@ final class InfiniteCanvasView: NSView {
             }
         }
         let cur = NSCursor.current
-        if cur === NSCursor.crosshair || cur === NSCursor.openHand || cur === NSCursor.closedHand {
+        if (applied != nil && cur === applied) ||
+           cur === NSCursor.crosshair || cur === NSCursor.openHand || cur === NSCursor.closedHand {
             NSCursor.arrow.set()
         }
     }

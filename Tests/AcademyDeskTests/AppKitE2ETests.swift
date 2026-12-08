@@ -1406,4 +1406,244 @@ final class AppKitE2ETests: XCTestCase {
             try rep.representation(using: .png, properties: [:])?.write(to: outDir.appendingPathComponent("hero-light.png"))
         }
     }
+
+    // MARK: - 12. Freeform Tool Cursors & All-WebView 120Hz Smooth Scroll E2E
+
+    func testFreeformToolCursorsAndVisualPreview() throws {
+        let (wsCache, wsCacheDir) = try makeTestCache()
+        defer { try? FileManager.default.removeItem(at: wsCacheDir) }
+
+        let settings = AppSettings.makeForTesting()
+        let wc = WorkspaceWindowController(settings: settings, cache: wsCache)
+        guard let win = wc.window else {
+            XCTFail("Missing workspace window")
+            return
+        }
+        defer { win.close() }
+        win.setFrame(NSRect(x: -4000, y: -4000, width: 1400, height: 860), display: true)
+        win.layoutIfNeeded()
+
+        let canvas = wc.boardVC.lessonCanvasView!
+        let openPt = NSPoint(x: win.frame.width * 0.65, y: win.frame.height * 0.5)
+
+        // 1. Pen cursor (colored nib) changes with color & width and is cached
+        canvas.activeTool = .pen
+        canvas.inkColor = .primary
+        canvas.penWidth = 2.5
+        let penPrimary = canvas.desiredCanvasCursor(windowPoint: openPt)
+        XCTAssertTrue(penPrimary === canvas.desiredCanvasCursor(windowPoint: openPt), "Pen cursor must be cached")
+        XCTAssertFalse(penPrimary === NSCursor.crosshair, "Pen must use Freeform nib cursor, not generic crosshair")
+        XCTAssertEqual(penPrimary.image.representations.count, 2, "Custom cursor must carry 2x + 1x representations")
+
+        canvas.inkColor = .blue
+        let penBlue = canvas.desiredCanvasCursor(windowPoint: openPt)
+        XCTAssertFalse(penBlue === penPrimary, "Changing inkColor must produce a distinct pen cursor")
+
+        canvas.penWidth = 4.5
+        let penBlueBold = canvas.desiredCanvasCursor(windowPoint: openPt)
+        XCTAssertFalse(penBlueBold === penBlue, "Changing penWidth must produce a distinct pen cursor")
+
+        // 2. Highlighter cursor (tilted translucent chisel)
+        canvas.activeTool = .highlighter
+        let hlBlue = canvas.desiredCanvasCursor(windowPoint: openPt)
+        XCTAssertFalse(hlBlue === penBlueBold, "Highlighter must have its own chisel cursor distinct from pen")
+        XCTAssertFalse(hlBlue === NSCursor.crosshair)
+
+        // 3. Eraser cursor (hollow ring, distinct for object vs partial)
+        canvas.activeTool = .eraser
+        canvas.eraserKind = .object
+        let eraserObject = canvas.desiredCanvasCursor(windowPoint: openPt)
+        canvas.eraserKind = .partial
+        let eraserPartial = canvas.desiredCanvasCursor(windowPoint: openPt)
+        XCTAssertFalse(eraserObject === eraserPartial, "Object vs partial eraser must have distinct cursors")
+        XCTAssertFalse(eraserObject === penPrimary)
+
+        // 4. Lasso / Select cursor (precision crosshair + Freeform lasso loop)
+        canvas.activeTool = .select
+        let lasso = canvas.desiredCanvasCursor(windowPoint: openPt)
+        XCTAssertFalse(lasso === NSCursor.arrow, "Lasso tool must show custom Freeform lasso cursor")
+        XCTAssertEqual(lasso.hotSpot, NSPoint(x: 9, y: 9), "Lasso hotspot must align with precision crosshair center")
+
+        // 5. Hand tool & temporary Space pan -> native openHand
+        canvas.activeTool = .hand
+        XCTAssertTrue(canvas.desiredCanvasCursor(windowPoint: openPt) === NSCursor.openHand)
+
+        canvas.activeTool = .pen
+        canvas.isSpacePanHeld = true
+        XCTAssertTrue(canvas.desiredCanvasCursor(windowPoint: openPt) === NSCursor.openHand)
+        canvas.isSpacePanHeld = false
+        XCTAssertTrue(canvas.desiredCanvasCursor(windowPoint: openPt) === penBlueBold)
+
+        // 6. Optional visual contact-sheet export for inspection (ACADEMYDESK_EXPORT_CURSOR_PREVIEW=/path/to.png)
+        if let previewPath = ProcessInfo.processInfo.environment["ACADEMYDESK_EXPORT_CURSOR_PREVIEW"],
+           !previewPath.isEmpty {
+            let entries: [(String, NSCursor)] = [
+                ("Pen 1.5", CanvasCursorFactory.penCursor(color: .primary, penWidth: 1.5, zoom: 1.0, isDark: true)),
+                ("Pen 2.5 Blue", CanvasCursorFactory.penCursor(color: .blue, penWidth: 2.5, zoom: 1.0, isDark: true)),
+                ("Pen 4.5 Coral", CanvasCursorFactory.penCursor(color: .coral, penWidth: 4.5, zoom: 1.0, isDark: true)),
+                ("HL Yellow", CanvasCursorFactory.highlighterCursor(color: .primary, zoom: 1.0, isDark: true)),
+                ("HL Green", CanvasCursorFactory.highlighterCursor(color: .green, zoom: 1.0, isDark: true)),
+                ("Eraser Obj", CanvasCursorFactory.eraserCursor(kind: .object, isDark: true)),
+                ("Eraser Part", CanvasCursorFactory.eraserCursor(kind: .partial, isDark: true)),
+                ("Lasso", CanvasCursorFactory.lassoCursor()),
+                ("Resize NWSE", CanvasCursorFactory.diagonalResizeCursor(nwse: true)),
+                ("Resize NESW", CanvasCursorFactory.diagonalResizeCursor(nwse: false))
+            ]
+            let cellW: CGFloat = 92
+            let rowH: CGFloat = 94
+            let width = Int(cellW) * entries.count
+            let height = Int(rowH) * 2
+            guard let rep = NSBitmapImageRep(
+                bitmapDataPlanes: nil,
+                pixelsWide: width * 2,
+                pixelsHigh: height * 2,
+                bitsPerSample: 8,
+                samplesPerPixel: 4,
+                hasAlpha: true,
+                isPlanar: false,
+                colorSpaceName: .calibratedRGB,
+                bytesPerRow: 0,
+                bitsPerPixel: 0
+            ) else { return }
+            rep.size = NSSize(width: width, height: height)
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+            let darkBg = NSColor(srgbRed: 0.110, green: 0.114, blue: 0.125, alpha: 1.0)
+            let lightBg = NSColor(srgbRed: 0.973, green: 0.973, blue: 0.965, alpha: 1.0)
+            darkBg.setFill()
+            NSRect(x: 0, y: rowH, width: CGFloat(width), height: rowH).fill()
+            lightBg.setFill()
+            NSRect(x: 0, y: 0, width: CGFloat(width), height: rowH).fill()
+            for (idx, item) in entries.enumerated() {
+                let x = CGFloat(idx) * cellW
+                let img = item.1.image
+                // Draw at 2x visual zoom so details are effortless to inspect!
+                let drawSize = NSSize(width: img.size.width * 1.6, height: img.size.height * 1.6)
+                for (rowIdx, isDarkRow) in [(1, true), (0, false)] {
+                    let rowY = CGFloat(rowIdx) * rowH
+                    let r = NSRect(
+                        x: x + (cellW - drawSize.width) * 0.5,
+                        y: rowY + (rowH - drawSize.height) * 0.5 + 8,
+                        width: drawSize.width,
+                        height: drawSize.height
+                    )
+                    img.draw(in: r, from: .zero, operation: .sourceOver, fraction: 1.0)
+                    let attrs: [NSAttributedString.Key: Any] = [
+                        .font: NSFont.systemFont(ofSize: 10, weight: .medium),
+                        .foregroundColor: isDarkRow ? NSColor.white.withAlphaComponent(0.75) : NSColor.black.withAlphaComponent(0.75)
+                    ]
+                    let label = NSAttributedString(string: item.0, attributes: attrs)
+                    let ls = label.size()
+                    label.draw(at: NSPoint(x: x + (cellW - ls.width) * 0.5, y: rowY + 8))
+                }
+            }
+            NSGraphicsContext.restoreGraphicsState()
+            try rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: previewPath))
+        }
+    }
+
+    func testWebSmoothScrollAcrossAllWebViewsAndShadowDOM() async throws {
+        let (wsCache, wsCacheDir) = try makeTestCache()
+        defer { try? FileManager.default.removeItem(at: wsCacheDir) }
+
+        let settings = AppSettings.makeForTesting()
+        let wc = WorkspaceWindowController(settings: settings, cache: wsCache)
+        guard let wsWin = wc.window else {
+            XCTFail("Missing workspace window")
+            return
+        }
+        defer { wsWin.close() }
+        wsWin.setFrame(NSRect(x: -5000, y: -5000, width: 1400, height: 860), display: true)
+
+        // 1. Verify WebSmoothScroll userScript is installed on BOTH MathAcademy tabs AND AI (ChatGPT + Gemini) WebViews!
+        let academyScripts = wc.academyTabsVC.tabs.first?.webView.configuration.userContentController.userScripts ?? []
+        XCTAssertTrue(
+            academyScripts.contains(where: { $0.source.contains("__adSmoothScrollInstalled") }),
+            "MathAcademy WKWebView must have WebSmoothScroll installed"
+        )
+
+        wc.setAIAssistantOpen(true, animated: false)
+        wc.aiAssistantVC.selectProvider(.chatgpt, animated: false)
+        let gptScripts = wc.aiAssistantVC.activeWebView?.configuration.userContentController.userScripts ?? []
+        XCTAssertTrue(
+            gptScripts.contains(where: { $0.source.contains("__adSmoothScrollInstalled") }),
+            "ChatGPT WKWebView must have WebSmoothScroll installed"
+        )
+
+        wc.aiAssistantVC.selectProvider(.gemini, animated: false)
+        let geminiScripts = wc.aiAssistantVC.activeWebView?.configuration.userContentController.userScripts ?? []
+        XCTAssertTrue(
+            geminiScripts.contains(where: { $0.source.contains("__adSmoothScrollInstalled") }),
+            "Gemini WKWebView must have WebSmoothScroll installed"
+        )
+
+        // 2. Verify live smooth scroll physics on window + nested overflow-y container + Shadow DOM container!
+        let cfg = WKWebViewConfiguration()
+        WebSmoothScroll.install(into: cfg.userContentController)
+        let wv = WKWebView(frame: NSRect(x: 0, y: 0, width: 420, height: 600), configuration: cfg)
+        let testWin = NSWindow(
+            contentRect: NSRect(x: -5000, y: -5000, width: 420, height: 600),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        testWin.isReleasedWhenClosed = false
+        testWin.contentView = wv
+        testWin.orderFront(nil)
+        defer { testWin.close() }
+
+        let html = """
+        <!doctype html>
+        <html>
+        <head><style>
+          body { margin: 0; height: 2400px; }
+          #inner { position: fixed; left: 10px; top: 10px; width: 180px; height: 200px; overflow-y: auto; }
+          #inner .pad { height: 1200px; }
+          #shadowHost { position: fixed; left: 210px; top: 10px; width: 180px; height: 200px; }
+        </style></head>
+        <body>
+          <div id="inner"><div class="pad"></div></div>
+          <div id="shadowHost"></div>
+          <script>
+            const sr = document.getElementById('shadowHost').attachShadow({ mode: 'open' });
+            sr.innerHTML = '<div id="sScroll" style="width:180px;height:200px;overflow-y:auto;"><div style="height:1200px;"></div></div>';
+            window.__sScroll = sr.getElementById('sScroll');
+          </script>
+        </body>
+        </html>
+        """
+        wv.loadHTMLString(html, baseURL: URL(string: "https://example.com/")!)
+        for _ in 0..<40 {
+            if let ready = try? await wv.evaluateJavaScript("Boolean(window.__adSmoothScrollInstalled && window.__sScroll)") as? Bool, ready {
+                break
+            }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+
+        func waitForScrollValue(_ expr: String, targetMin: Double) async throws -> Double {
+            var latest = 0.0
+            for _ in 0..<40 {
+                latest = (try await wv.evaluateJavaScript(expr) as! NSNumber).doubleValue
+                if latest >= targetMin { return latest }
+                try await Task.sleep(nanoseconds: 40_000_000)
+            }
+            return latest
+        }
+
+        // Smooth scroll nested container (ChatGPT style)
+        _ = try await wv.evaluateJavaScript("window.__adSmoothWheel(80, 100, 0, 180);")
+        let innerTop = try await waitForScrollValue("document.getElementById('inner').scrollTop", targetMin: 155.0)
+        XCTAssertGreaterThan(innerTop, 150.0, "Nested ChatGPT-style container must smoothly scroll to target (got \(innerTop))")
+        XCTAssertLessThan(innerTop, 200.0)
+
+        // Smooth scroll open Shadow DOM container (Gemini style)
+        _ = try await wv.evaluateJavaScript("window.__adSmoothWheel(280, 100, 0, 160);")
+        let shadowTop = try await waitForScrollValue("window.__sScroll.scrollTop", targetMin: 135.0)
+        XCTAssertGreaterThan(shadowTop, 130.0, "Shadow DOM Gemini-style container must smoothly scroll to target (got \(shadowTop))")
+
+        // Smooth scroll main document window (MathAcademy style)
+        _ = try await wv.evaluateJavaScript("window.__adSmoothWheel(200, 420, 0, 220);")
+        let winY = try await waitForScrollValue("window.scrollY", targetMin: 185.0)
+        XCTAssertGreaterThan(winY, 180.0, "Document window must smoothly scroll to target (got \(winY))")
+    }
 }

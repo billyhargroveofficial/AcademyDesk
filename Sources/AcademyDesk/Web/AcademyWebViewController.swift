@@ -123,6 +123,7 @@ final class AcademyWebViewController: NSViewController {
         if ucc.userScripts.isEmpty {
             installUserScripts(into: ucc)
         }
+        WebSmoothScroll.install(into: ucc)
 
         let wv = WKWebView(frame: .zero, configuration: config)
         wv.translatesAutoresizingMaskIntoConstraints = false

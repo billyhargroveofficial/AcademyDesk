@@ -162,17 +162,22 @@ final class AcademyTabsViewController: NSViewController {
         }
 
         scrollEventMonitor = NSEvent.addLocalMonitorForEvents(matching: [
-            .otherMouseDown, .otherMouseDragged, .otherMouseUp, .mouseMoved
+            .scrollWheel, .otherMouseDown, .otherMouseDragged, .otherMouseUp, .mouseMoved
         ]) { [weak self] event in
-            guard let self, let win = self.view.window, event.window === win else { return event }
+            guard let self, let eventWin = event.window else { return event }
+            if event.type == .scrollWheel {
+                return self.handleSmoothWheelEvent(event, in: eventWin)
+            }
+            guard let mainWin = self.view.window, eventWin === mainWin else { return event }
             return self.handleWebScrollEvent(event)
         }
     }
 
-    /// Hit-tests the window contentView to find the exact unoccluded `WKWebView` under `winPt`.
+    /// Hit-tests `window.contentView` to find the exact unoccluded `WKWebView` under `winPt`.
+    /// Works across left MathAcademy tabs, right pinned reference tab, right AI (ChatGPT/Gemini), and popup windows.
     /// Returns nil when over canvas, SnipOverlay, resize handles, buttons, or Calculator!
-    private func topmostWebView(atWindowPoint winPt: NSPoint) -> WKWebView? {
-        guard let win = view.window, let content = win.contentView else { return nil }
+    private func topmostWebView(in window: NSWindow?, atWindowPoint winPt: NSPoint) -> WKWebView? {
+        guard let win = window, let content = win.contentView else { return nil }
         let ptInSuper = content.superview?.convert(winPt, from: nil) ?? winPt
         guard let hit = content.hitTest(ptInSuper) else { return nil }
         var cursor: NSView? = hit
@@ -185,6 +190,47 @@ final class AcademyTabsViewController: NSViewController {
             }
             cursor = v.superview
         }
+        return nil
+    }
+
+    private func topmostWebView(atWindowPoint winPt: NSPoint) -> WKWebView? {
+        topmostWebView(in: view.window, atWindowPoint: winPt)
+    }
+
+    /// Intercepts discrete mouse-wheel ticks over ANY `WKWebView` and feeds them into the
+    /// 120Hz/display-synced `WebSmoothScroll` engine; leaves trackpad/Magic Mouse & Cmd-zoom 100% native!
+    private func handleSmoothWheelEvent(_ event: NSEvent, in eventWin: NSWindow) -> NSEvent? {
+        let winPt = event.locationInWindow
+        guard let targetWV = topmostWebView(in: eventWin, atWindowPoint: winPt) else {
+            return event
+        }
+        if targetWV.url?.pathExtension.lowercased() == "pdf" {
+            return event
+        }
+        // Preserve native browser zoom on Cmd/Ctrl + Wheel
+        if event.modifierFlags.contains(.command) || event.modifierFlags.contains(.control) {
+            return event
+        }
+        // Trackpad / Magic Mouse / pixel-smooth driver: keep native macOS rubber-band & ProMotion momentum!
+        if event.hasPreciseScrollingDeltas {
+            if event.phase == .began {
+                WebSmoothScroll.cancelSmoothScroll(in: targetWV)
+            }
+            return event
+        }
+        // Respect Reduce Motion accessibility setting
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            return event
+        }
+        guard event.phase.isEmpty && event.momentumPhase.isEmpty else {
+            return event
+        }
+        let (domDX, domDY) = WebSmoothScroll.discreteWheelDOMDeltas(from: event)
+        guard abs(domDX) > 0.01 || abs(domDY) > 0.01 else {
+            return event
+        }
+        stopMomentum()
+        WebSmoothScroll.dispatchSmoothWheel(to: targetWV, windowPoint: winPt, domDX: domDX, domDY: domDY)
         return nil
     }
 
@@ -342,28 +388,15 @@ final class AcademyTabsViewController: NSViewController {
     }
 
     private func scrollWebView(_ wv: WKWebView, dx: Double, dy: Double) {
-        // Route horizontal drag into nearest horizontally-scrollable ancestor (e.g. wide MathJax formula) when present!
-        let js = """
-        (() => {
-          const dx = \(dx), dy = \(dy);
-          if (Math.abs(dx) > 0.5) {
-            const hovered = document.querySelectorAll(':hover');
-            for (let i = hovered.length - 1; i >= 0; i--) {
-              const el = hovered[i];
-              if (el && el !== document.documentElement && el !== document.body && el.scrollWidth > el.clientWidth + 2) {
-                const cs = getComputedStyle(el);
-                if (cs.overflowX === 'auto' || cs.overflowX === 'scroll') {
-                  el.scrollLeft += dx;
-                  if (Math.abs(dy) > 0.5) window.scrollBy(0, dy);
-                  return;
-                }
-              }
+        // Use Shadow-DOM-aware scroll routing so middle-mouse & Huion pen drag works across
+        // MathAcademy, wide MathJax formulas, AND ChatGPT/Gemini inner chat scroll containers!
+        let winPt = lastScrollWinPt ?? {
+            if let win = wv.window {
+                return win.mouseLocationOutsideOfEventStream
             }
-          }
-          window.scrollBy(dx, dy);
-        })();
-        """
-        wv.evaluateJavaScript(js, completionHandler: nil)
+            return NSPoint(x: wv.bounds.midX, y: wv.bounds.midY)
+        }()
+        WebSmoothScroll.dispatchDirectScroll(to: wv, windowPoint: winPt, domDX: dx, domDY: dy)
     }
 
     // MARK: - Tab Lifecycle & Zero-Reload Reparenting

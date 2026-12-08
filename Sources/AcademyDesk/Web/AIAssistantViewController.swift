@@ -281,6 +281,7 @@ final class AIAssistantViewController: NSViewController {
         cfg.defaultWebpagePreferences.allowsContentJavaScript = true
         cfg.preferences.javaScriptCanOpenWindowsAutomatically = true
         cfg.preferences.isElementFullscreenEnabled = true
+        WebSmoothScroll.install(into: cfg.userContentController)
 
         let wv = WKWebView(frame: contentContainer.bounds, configuration: cfg)
         wv.customUserAgent = Self.safariUserAgent
@@ -414,6 +415,7 @@ extension AIAssistantViewController: WKNavigationDelegate, WKUIDelegate, NSWindo
         windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
         // Support native OAuth sign-in popups (Google, Apple, Microsoft, OpenAI) keeping the exact shared configuration!
+        WebSmoothScroll.install(into: configuration.userContentController)
         let popupWV = WKWebView(frame: NSRect(x: 0, y: 0, width: 520, height: 680), configuration: configuration)
         popupWV.customUserAgent = Self.safariUserAgent
         popupWV.navigationDelegate = self
