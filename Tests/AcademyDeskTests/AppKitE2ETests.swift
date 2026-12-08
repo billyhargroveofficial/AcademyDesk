@@ -1433,7 +1433,7 @@ final class AppKitE2ETests: XCTestCase {
         let penPrimary = canvas.desiredCanvasCursor(windowPoint: openPt)
         XCTAssertTrue(penPrimary === canvas.desiredCanvasCursor(windowPoint: openPt), "Pen cursor must be cached")
         XCTAssertFalse(penPrimary === NSCursor.crosshair, "Pen must use Freeform pencil cursor, not generic crosshair")
-        XCTAssertEqual(penPrimary.hotSpot, NSPoint(x: 4, y: 28), "Pencil hotspot must sit exactly on the graphite tip")
+        XCTAssertEqual(penPrimary.hotSpot, NSPoint(x: 4, y: 4), "Pencil hotspot must sit at top-left graphite tip (extending down-right like Freeform)")
         XCTAssertEqual(penPrimary.image.representations.count, 2, "Custom cursor must carry 2x + 1x representations")
 
         // Monochrome Freeform pencil does not tint by color or width

@@ -7,8 +7,8 @@ import AppKit
 enum CanvasCursorFactory {
     enum Spec: Hashable {
         case pen
-        case highlighter(color: InkColorID, length: Int, isDark: Bool)
-        case eraser(kind: EraserKind, diameter: Int, isDark: Bool)
+        case highlighter(color: InkColorID, isDark: Bool)
+        case eraser(kind: EraserKind)
         case lasso
         case resizeNWSE
         case resizeNESW
@@ -25,16 +25,11 @@ enum CanvasCursorFactory {
     }
 
     static func highlighterCursor(color: InkColorID, zoom: Double, isDark: Bool) -> NSCursor {
-        let zoomFactor = max(0.85, min(1.30, sqrt(max(0.1, zoom))))
-        let raw = 20.0 * zoomFactor
-        let evenLength = max(18, min(26, Int((raw / 2.0).rounded()) * 2))
-        return cursor(for: .highlighter(color: color, length: evenLength, isDark: isDark))
+        cursor(for: .highlighter(color: color, isDark: isDark))
     }
 
     static func eraserCursor(kind: EraserKind, isDark: Bool) -> NSCursor {
-        // Matches exact screen-space hit diameters in InfiniteCanvasView.eraseAt (10 pt / 12 pt radius).
-        let diameter = (kind == .object) ? 20 : 24
-        return cursor(for: .eraser(kind: kind, diameter: diameter, isDark: isDark))
+        cursor(for: .eraser(kind: kind))
     }
 
     static func lassoCursor() -> NSCursor {
@@ -64,25 +59,27 @@ enum CanvasCursorFactory {
         switch spec {
         case .pen:
             let side: CGFloat = 32
-            let tipPoint = NSPoint(x: 4, y: 28)
+            let tipPoint = NSPoint(x: 4, y: 4)
             let image = renderMultiScaleImage(size: NSSize(width: side, height: side)) { ctx in
                 drawFreeformPencil(in: ctx, tipPoint: tipPoint)
             }
             return NSCursor(image: image, hotSpot: tipPoint)
 
-        case .highlighter(let color, let length, let isDark):
-            let side: CGFloat = 36
+        case .highlighter(let color, let isDark):
+            let side: CGFloat = 32
+            let tipPoint = NSPoint(x: 4, y: 4)
             let image = renderMultiScaleImage(size: NSSize(width: side, height: side)) { ctx in
-                drawHighlighterNib(in: ctx, side: side, color: color, length: CGFloat(length), isDark: isDark)
+                drawFreeformHighlighter(in: ctx, tipPoint: tipPoint, color: color, isDark: isDark)
             }
-            return NSCursor(image: image, hotSpot: NSPoint(x: side * 0.5, y: side * 0.5))
+            return NSCursor(image: image, hotSpot: tipPoint)
 
-        case .eraser(let kind, let diameter, let isDark):
-            let side: CGFloat = 36
+        case .eraser(let kind):
+            let side: CGFloat = 32
+            let tipPoint = NSPoint(x: 5, y: 5)
             let image = renderMultiScaleImage(size: NSSize(width: side, height: side)) { ctx in
-                drawEraserRing(in: ctx, side: side, kind: kind, diameter: CGFloat(diameter), isDark: isDark)
+                drawFreeformEraser(in: ctx, tipPoint: tipPoint, kind: kind)
             }
-            return NSCursor(image: image, hotSpot: NSPoint(x: side * 0.5, y: side * 0.5))
+            return NSCursor(image: image, hotSpot: tipPoint)
 
         case .lasso:
             let side: CGFloat = 32
@@ -139,14 +136,14 @@ enum CanvasCursorFactory {
         return image
     }
 
-    // MARK: - Pen Pencil (Clean Monochrome Apple Freeform 45° Pencil, Exact Tip HotSpot)
+    // MARK: - Pen Pencil (Apple Freeform Pencil: Bottom-Right -> Top-Left Tip HotSpot ↖)
 
     private static func drawFreeformPencil(
         in ctx: CGContext,
         tipPoint: NSPoint
     ) {
-        // Coordinate system rotated -45° around tipPoint (4, 28) so +X goes UP-RIGHT along the pencil barrel.
-        // Clean, crisp monochrome macOS Freeform pencil silhouette (no distracting ink-color tint!).
+        // Rotate +45° around top-left tipPoint (4, 4) so +X extends DOWN-RIGHT (+X, +Y in flipped coords),
+        // putting the pencil body comfortably below-right of the pointer and the sharp tip right at (4, 4)!
         let halfW: CGFloat = 2.65
         let coneEnd: CGFloat = 6.4
         let capStart: CGFloat = 19.6
@@ -165,9 +162,9 @@ enum CanvasCursorFactory {
 
         ctx.saveGState()
         ctx.translateBy(x: tipPoint.x, y: tipPoint.y)
-        ctx.rotate(by: -.pi / 4.0)
+        ctx.rotate(by: .pi / 4.0)
 
-        // 1. Soft macOS cursor shadow + crisp white outer halo (identical to native macOS cursors)
+        // 1. Soft macOS cursor shadow + crisp white outer halo
         ctx.saveGState()
         ctx.setShadow(offset: CGSize(width: 0, height: -0.9), blur: 1.7, color: NSColor.black.withAlphaComponent(0.38).cgColor)
         ctx.addPath(silhouette)
@@ -177,7 +174,6 @@ enum CanvasCursorFactory {
         ctx.strokePath()
         ctx.restoreGState()
 
-        // Hairline dark outer edge so the white halo stays razor-sharp on bright white paper
         ctx.addPath(silhouette)
         ctx.setStrokeColor(NSColor.black.withAlphaComponent(0.32).cgColor)
         ctx.setLineWidth(3.0)
@@ -195,25 +191,20 @@ enum CanvasCursorFactory {
         ctx.addPath(silhouette)
         ctx.clip()
 
-        // Clean light-gray/white sharpened cone (contrasts clearly with the dark graphite tip & barrel)
         ctx.setFillColor(NSColor(srgbRed: 0.95, green: 0.95, blue: 0.96, alpha: 1.0).cgColor)
         ctx.fill(CGRect(x: 0, y: -halfW, width: coneEnd + 0.4, height: halfW * 2))
 
-        // Crisp black graphite point right at hotSpot (0, 0)
         ctx.setFillColor(NSColor(srgbRed: 0.08, green: 0.09, blue: 0.11, alpha: 1.0).cgColor)
         ctx.fill(CGRect(x: 0, y: -halfW, width: tipEnd, height: halfW * 2))
 
-        // Solid sleek black-charcoal pencil barrel
         ctx.setFillColor(NSColor(srgbRed: 0.10, green: 0.11, blue: 0.13, alpha: 1.0).cgColor)
         ctx.fill(CGRect(x: coneEnd, y: -halfW, width: capEnd - coneEnd + 1, height: halfW * 2))
 
-        // Crisp white collar line near the eraser end (signature Freeform / macOS pencil detail)
         ctx.setFillColor(NSColor.white.withAlphaComponent(0.92).cgColor)
         ctx.fill(CGRect(x: capStart - 0.6, y: -halfW, width: 1.25, height: halfW * 2))
 
         ctx.restoreGState()
 
-        // 3. Crisp dark outline framing the sharpened cone cleanly
         ctx.addPath(silhouette)
         ctx.setStrokeColor(NSColor(srgbRed: 0.08, green: 0.09, blue: 0.11, alpha: 0.92).cgColor)
         ctx.setLineWidth(0.95)
@@ -223,116 +214,168 @@ enum CanvasCursorFactory {
         ctx.restoreGState()
     }
 
-    // MARK: - Highlighter Nib (Freeform 45° Tilted Translucent Chisel Tip)
+    // MARK: - Highlighter (Apple Freeform Chisel Marker: Bottom-Right -> Top-Left Tip ↖)
 
-    private static func drawHighlighterNib(
+    private static func drawFreeformHighlighter(
         in ctx: CGContext,
-        side: CGFloat,
+        tipPoint: NSPoint,
         color: InkColorID,
-        length: CGFloat,
         isDark: Bool
     ) {
-        let center = CGPoint(x: side * 0.5, y: side * 0.5)
-        let thickness = max(7.0, min(10.0, length * 0.39))
-        let chiselRect = CGRect(x: -length * 0.5, y: -thickness * 0.5, width: length, height: thickness)
-        let corner = thickness * 0.42
+        // Same ergonomic ↖ orientation as the pencil, with a distinct broader chisel marker body & colored chisel tip!
+        let halfW: CGFloat = 3.25
+        let tipEnd: CGFloat = 3.4
+        let shoulderEnd: CGFloat = 6.2
+        let capStart: CGFloat = 19.6
+        let capEnd: CGFloat = 23.2
 
         let baseHL = InkColorPalette.nsColor(color, dark: isDark, isHighlighter: true)
-        let cursorFill = baseHL.withAlphaComponent(0.58)
+        let tipColor = baseHL.withAlphaComponent(0.95)
+
+        let silhouette = CGMutablePath()
+        // Chisel-cut tip right at (0, 0)
+        silhouette.move(to: CGPoint(x: 0, y: -0.6))
+        silhouette.addLine(to: CGPoint(x: 1.8, y: -2.1))
+        silhouette.addLine(to: CGPoint(x: shoulderEnd, y: -halfW))
+        silhouette.addLine(to: CGPoint(x: capEnd - 1.2, y: -halfW))
+        silhouette.addQuadCurve(to: CGPoint(x: capEnd, y: -halfW + 1.2), control: CGPoint(x: capEnd, y: -halfW))
+        silhouette.addLine(to: CGPoint(x: capEnd, y: halfW - 1.2))
+        silhouette.addQuadCurve(to: CGPoint(x: capEnd - 1.2, y: halfW), control: CGPoint(x: capEnd, y: halfW))
+        silhouette.addLine(to: CGPoint(x: shoulderEnd, y: halfW))
+        silhouette.addLine(to: CGPoint(x: 0.6, y: 1.6))
+        silhouette.closeSubpath()
 
         ctx.saveGState()
-        ctx.translateBy(x: center.x, y: center.y)
-        ctx.rotate(by: -.pi / 4.0)
+        ctx.translateBy(x: tipPoint.x, y: tipPoint.y)
+        ctx.rotate(by: .pi / 4.0)
 
-        let path = CGPath(roundedRect: chiselRect, cornerWidth: corner, cornerHeight: corner, transform: nil)
-
-        // Subtle shadow + translucent highlighter fill
         ctx.saveGState()
-        ctx.setShadow(offset: CGSize(width: 0, height: -0.8), blur: 1.8, color: NSColor.black.withAlphaComponent(0.32).cgColor)
-        ctx.addPath(path)
-        ctx.setFillColor(cursorFill.cgColor)
-        ctx.fillPath()
+        ctx.setShadow(offset: CGSize(width: 0, height: -0.9), blur: 1.7, color: NSColor.black.withAlphaComponent(0.38).cgColor)
+        ctx.addPath(silhouette)
+        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.98).cgColor)
+        ctx.setLineWidth(2.6)
+        ctx.setLineJoin(.round)
+        ctx.strokePath()
         ctx.restoreGState()
 
-        // Outer dark contrast stroke
-        ctx.addPath(path)
-        ctx.setStrokeColor(NSColor.black.withAlphaComponent(0.58).cgColor)
-        ctx.setLineWidth(2.1)
+        ctx.addPath(silhouette)
+        ctx.setStrokeColor(NSColor.black.withAlphaComponent(0.32).cgColor)
+        ctx.setLineWidth(3.0)
+        ctx.setLineJoin(.round)
         ctx.strokePath()
 
-        // Inner crisp white stroke
-        ctx.addPath(path)
-        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.95).cgColor)
-        ctx.setLineWidth(1.05)
+        ctx.addPath(silhouette)
+        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.98).cgColor)
+        ctx.setLineWidth(2.2)
+        ctx.setLineJoin(.round)
         ctx.strokePath()
 
-        // Precision center dot
-        let dotR: CGFloat = 1.25
-        let dotRect = CGRect(x: -dotR, y: -dotR, width: dotR * 2, height: dotR * 2)
-        ctx.setFillColor(NSColor.black.withAlphaComponent(0.65).cgColor)
-        ctx.fillEllipse(in: dotRect.insetBy(dx: -0.6, dy: -0.6))
-        ctx.setFillColor(NSColor.white.withAlphaComponent(0.95).cgColor)
-        ctx.fillEllipse(in: dotRect)
+        ctx.saveGState()
+        ctx.addPath(silhouette)
+        ctx.clip()
+
+        // Light collar shoulder
+        ctx.setFillColor(NSColor(srgbRed: 0.94, green: 0.94, blue: 0.96, alpha: 1.0).cgColor)
+        ctx.fill(CGRect(x: 0, y: -halfW, width: shoulderEnd + 0.4, height: halfW * 2))
+
+        // Colored chisel felt tip
+        ctx.setFillColor(tipColor.cgColor)
+        ctx.fill(CGRect(x: 0, y: -halfW, width: tipEnd, height: halfW * 2))
+
+        // Sleek dark barrel
+        ctx.setFillColor(NSColor(srgbRed: 0.13, green: 0.14, blue: 0.16, alpha: 1.0).cgColor)
+        ctx.fill(CGRect(x: shoulderEnd, y: -halfW, width: capEnd - shoulderEnd + 1, height: halfW * 2))
+
+        // Colored accent band at the rear of the highlighter
+        ctx.setFillColor(tipColor.cgColor)
+        ctx.fill(CGRect(x: capStart, y: -halfW, width: 2.0, height: halfW * 2))
+
+        ctx.restoreGState()
+
+        ctx.addPath(silhouette)
+        ctx.setStrokeColor(NSColor(srgbRed: 0.08, green: 0.09, blue: 0.11, alpha: 0.92).cgColor)
+        ctx.setLineWidth(0.95)
+        ctx.setLineJoin(.round)
+        ctx.strokePath()
 
         ctx.restoreGState()
     }
 
-    // MARK: - Eraser Ring (Freeform Circular Eraser)
+    // MARK: - Eraser (Apple Freeform Classic Angled Block Eraser: Bottom-Right -> Top-Left ↖)
 
-    private static func drawEraserRing(
+    private static func drawFreeformEraser(
         in ctx: CGContext,
-        side: CGFloat,
-        kind: EraserKind,
-        diameter: CGFloat,
-        isDark: Bool
+        tipPoint: NSPoint,
+        kind: EraserKind
     ) {
-        let center = CGPoint(x: side * 0.5, y: side * 0.5)
-        let r = diameter * 0.5
-        let ringRect = CGRect(x: center.x - r, y: center.y - r, width: diameter, height: diameter)
+        // Classic two-tone Freeform block eraser extending down-right from top-left hotSpot (5, 5)!
+        let halfW: CGFloat = 4.6
+        let length: CGFloat = 17.5
+        let splitX: CGFloat = 8.4
+        let rect = CGRect(x: 0, y: -halfW, width: length, height: halfW * 2)
+        let silhouette = CGPath(roundedRect: rect, cornerWidth: 2.2, cornerHeight: 2.2, transform: nil)
 
-        // Subtle frosted fill
-        ctx.setFillColor(
-            (isDark ? NSColor.white.withAlphaComponent(0.12) : NSColor.white.withAlphaComponent(0.45)).cgColor
-        )
-        ctx.fillEllipse(in: ringRect)
-
-        // Outer dark contrast stroke with shadow
         ctx.saveGState()
-        ctx.setShadow(offset: CGSize(width: 0, height: -0.8), blur: 1.8, color: NSColor.black.withAlphaComponent(0.34).cgColor)
-        ctx.setStrokeColor(NSColor.black.withAlphaComponent(0.65).cgColor)
-        ctx.setLineWidth(2.4)
-        ctx.strokeEllipse(in: ringRect)
+        ctx.translateBy(x: tipPoint.x, y: tipPoint.y)
+        ctx.rotate(by: .pi / 4.0)
+
+        // 1. Soft drop shadow + crisp macOS white outer outline
+        ctx.saveGState()
+        ctx.setShadow(offset: CGSize(width: 0, height: -0.9), blur: 1.8, color: NSColor.black.withAlphaComponent(0.38).cgColor)
+        ctx.addPath(silhouette)
+        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.98).cgColor)
+        ctx.setLineWidth(2.6)
+        ctx.setLineJoin(.round)
+        ctx.strokePath()
         ctx.restoreGState()
 
-        // Crisp white ring
-        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.96).cgColor)
-        ctx.setLineWidth(1.3)
-        ctx.strokeEllipse(in: ringRect)
+        ctx.addPath(silhouette)
+        ctx.setStrokeColor(NSColor.black.withAlphaComponent(0.32).cgColor)
+        ctx.setLineWidth(3.0)
+        ctx.setLineJoin(.round)
+        ctx.strokePath()
 
-        if kind == .object {
-            // Subtle centered "×" signaling whole-stroke object eraser
-            let arm: CGFloat = 2.6
-            let drawCross = { (color: NSColor, width: CGFloat) in
-                ctx.setStrokeColor(color.cgColor)
-                ctx.setLineWidth(width)
-                ctx.setLineCap(.round)
-                ctx.move(to: CGPoint(x: center.x - arm, y: center.y - arm))
-                ctx.addLine(to: CGPoint(x: center.x + arm, y: center.y + arm))
-                ctx.move(to: CGPoint(x: center.x + arm, y: center.y - arm))
-                ctx.addLine(to: CGPoint(x: center.x - arm, y: center.y + arm))
-                ctx.strokePath()
-            }
-            drawCross(NSColor.black.withAlphaComponent(0.65), 2.3)
-            drawCross(NSColor.white.withAlphaComponent(0.95), 1.15)
-        } else {
-            // Precision center pinpoint for partial/pixel eraser
-            let dotR: CGFloat = 1.3
-            let dotRect = CGRect(x: center.x - dotR, y: center.y - dotR, width: dotR * 2, height: dotR * 2)
-            ctx.setFillColor(NSColor.black.withAlphaComponent(0.65).cgColor)
-            ctx.fillEllipse(in: dotRect.insetBy(dx: -0.6, dy: -0.6))
-            ctx.setFillColor(NSColor.white.withAlphaComponent(0.96).cgColor)
-            ctx.fillEllipse(in: dotRect)
+        ctx.addPath(silhouette)
+        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.98).cgColor)
+        ctx.setLineWidth(2.2)
+        ctx.setLineJoin(.round)
+        ctx.strokePath()
+
+        // 2. Two-tone eraser body (crisp light rubber erasing tip + dark sleeve grip)
+        ctx.saveGState()
+        ctx.addPath(silhouette)
+        ctx.clip()
+
+        // Front light rubber half (touching hotSpot at x=0)
+        ctx.setFillColor(NSColor(srgbRed: 0.96, green: 0.96, blue: 0.97, alpha: 1.0).cgColor)
+        ctx.fill(CGRect(x: 0, y: -halfW, width: splitX, height: halfW * 2))
+
+        // Back dark sleeve half
+        ctx.setFillColor(NSColor(srgbRed: 0.13, green: 0.14, blue: 0.17, alpha: 1.0).cgColor)
+        ctx.fill(CGRect(x: splitX, y: -halfW, width: length - splitX, height: halfW * 2))
+
+        // Subtle grip stripe on the sleeve distinguishing partial eraser cleanly without clutter
+        if kind == .partial {
+            ctx.setFillColor(NSColor.white.withAlphaComponent(0.85).cgColor)
+            ctx.fill(CGRect(x: splitX + 2.3, y: -halfW, width: 1.15, height: halfW * 2))
         }
+
+        // Crisp seam between rubber and sleeve
+        ctx.setStrokeColor(NSColor(srgbRed: 0.08, green: 0.09, blue: 0.11, alpha: 0.9).cgColor)
+        ctx.setLineWidth(0.95)
+        ctx.move(to: CGPoint(x: splitX, y: -halfW))
+        ctx.addLine(to: CGPoint(x: splitX, y: halfW))
+        ctx.strokePath()
+
+        ctx.restoreGState()
+
+        // 3. Crisp dark outer border framing the light rubber half on light backgrounds
+        ctx.addPath(silhouette)
+        ctx.setStrokeColor(NSColor(srgbRed: 0.08, green: 0.09, blue: 0.11, alpha: 0.92).cgColor)
+        ctx.setLineWidth(1.0)
+        ctx.strokePath()
+
+        ctx.restoreGState()
     }
 
     // MARK: - Lasso / Select (Precision Crosshair + Freeform Lasso Loop Badge)
