@@ -1670,7 +1670,7 @@ final class InfiniteCanvasView: NSView {
             lastLiveGeometry = geom
         }
 
-        var affine = screenAffineTransform(size: bounds.size)
+        var affine = liveLayerAffineTransform(size: bounds.size)
         let screenPath = geom.path.copy(using: &affine) ?? geom.path
         let color = resolveColor(stroke.color, dark: isDarkMode, isHighlighter: stroke.kind == .highlighter)
 
@@ -1765,11 +1765,20 @@ final class InfiniteCanvasView: NSView {
 
     // MARK: - Static Scene Rendering & Fast Tiled Dot Grid
 
-    private func screenAffineTransform(size: CGSize) -> CGAffineTransform {
+    /// Maps world coordinates (Y-down) directly into `CAShapeLayer.path` coordinates (Y-up on macOS!).
+    private func liveLayerAffineTransform(size: CGSize) -> CGAffineTransform {
         var t = CGAffineTransform(translationX: size.width * 0.5, y: size.height * 0.5)
-        t = t.scaledBy(x: CGFloat(document.camera.zoom), y: CGFloat(document.camera.zoom))
+        t = t.scaledBy(x: CGFloat(document.camera.zoom), y: CGFloat(-document.camera.zoom))
         t = t.translatedBy(x: CGFloat(-document.camera.center.x), y: CGFloat(-document.camera.center.y))
         return t
+    }
+
+    private func flipRectForShapeLayer(_ r: CGRect) -> CGRect {
+        CGRect(x: r.minX, y: bounds.height - r.maxY, width: r.width, height: r.height)
+    }
+
+    private func flipPointForShapeLayer(_ p: CGPoint) -> CGPoint {
+        CGPoint(x: p.x, y: bounds.height - p.y)
     }
 
     private func renderStaticScene(in ctx: CGContext, size: CGSize, clipWorld: CGRect?) {
@@ -1976,7 +1985,7 @@ final class InfiniteCanvasView: NSView {
             let worldRect = selectedStrokesBounds()
             let screenRect = document.camera.worldRectToScreen(worldRect, viewportSize: bounds.size).insetBy(dx: -6, dy: -6)
             selectionStrokeLayer.strokeColor = accent.cgColor
-            selectionStrokeLayer.path = CGPath(rect: screenRect, transform: nil)
+            selectionStrokeLayer.path = CGPath(rect: flipRectForShapeLayer(screenRect), transform: nil)
         } else {
             selectionStrokeLayer.path = nil
         }
@@ -1984,7 +1993,7 @@ final class InfiniteCanvasView: NSView {
         if let imgID = selectedImageID, let card = document.images.first(where: { $0.id == imgID }) {
             let screenRect = document.camera.worldRectToScreen(card.frame, viewportSize: bounds.size)
             selectionImageLayer.strokeColor = accent.cgColor
-            selectionImageLayer.path = CGPath(rect: screenRect, transform: nil)
+            selectionImageLayer.path = CGPath(rect: flipRectForShapeLayer(screenRect), transform: nil)
 
             let handles = CGMutablePath()
             let handlePts = [
@@ -1992,7 +2001,7 @@ final class InfiniteCanvasView: NSView {
                 CGPoint(x: screenRect.maxX, y: screenRect.minY),
                 CGPoint(x: screenRect.minX, y: screenRect.maxY),
                 CGPoint(x: screenRect.maxX, y: screenRect.maxY)
-            ]
+            ].map(flipPointForShapeLayer)
             for hp in handlePts {
                 handles.addEllipse(in: CGRect(x: hp.x - 4.5, y: hp.y - 4.5, width: 9, height: 9))
             }
@@ -2009,7 +2018,7 @@ final class InfiniteCanvasView: NSView {
             let rect = CGRect(x: min(a.x, b.x), y: min(a.y, b.y), width: abs(b.x - a.x), height: abs(b.y - a.y))
             marqueeLayer.fillColor = accent.withAlphaComponent(0.12).cgColor
             marqueeLayer.strokeColor = accent.cgColor
-            marqueeLayer.path = CGPath(rect: rect, transform: nil)
+            marqueeLayer.path = CGPath(rect: flipRectForShapeLayer(rect), transform: nil)
         } else {
             marqueeLayer.path = nil
         }

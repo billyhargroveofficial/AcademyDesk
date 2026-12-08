@@ -1835,6 +1835,31 @@ final class AppKitE2ETests: XCTestCase {
         let up = NSEvent.mouseEvent(with: .leftMouseUp, location: NSPoint(x: 420, y: 900 - 90), modifierFlags: [], timestamp: 1.04, windowNumber: win.windowNumber, context: nil, eventNumber: 3, clickCount: 1, pressure: 0.5)!
         canvas.mouseDown(with: down)
         canvas.mouseDragged(with: drag)
+
+        // Check LIVE stroke pixel position DURING drag (BEFORE mouseUp!) — must sit right under the pencil at y=90, NOT flipped at y=810!
+        guard let liveRep = canvas.bitmapImageRepForCachingDisplay(in: canvas.bounds) else {
+            XCTFail("Failed to allocate live display bitmap")
+            return
+        }
+        canvas.cacheDisplay(in: canvas.bounds, to: liveRep)
+        let liveScaleY = CGFloat(liveRep.pixelsHigh) / canvas.bounds.height
+        let liveScaleX = CGFloat(liveRep.pixelsWide) / canvas.bounds.width
+        let liveSampleX = Int(310 * liveScaleX)
+        let liveTopBandY = Int(90 * liveScaleY)
+        let liveBotBandY = Int((900 - 90) * liveScaleY)
+        var maxLiveTop: CGFloat = 0
+        var maxLiveBot: CGFloat = 0
+        for dy in -6...6 {
+            if let cTop = liveRep.colorAt(x: liveSampleX, y: max(0, min(liveRep.pixelsHigh - 1, liveTopBandY + dy)))?.usingColorSpace(.sRGB) {
+                maxLiveTop = max(maxLiveTop, cTop.redComponent)
+            }
+            if let cBot = liveRep.colorAt(x: liveSampleX, y: max(0, min(liveRep.pixelsHigh - 1, liveBotBandY + dy)))?.usingColorSpace(.sRGB) {
+                maxLiveBot = max(maxLiveBot, cBot.redComponent)
+            }
+        }
+        XCTAssertGreaterThan(maxLiveTop, 0.70, "LIVE stroke during drag must render directly under pointer at y=90 (got \(maxLiveTop))")
+        XCTAssertLessThan(maxLiveBot, 0.30, "LIVE stroke during drag must NOT render mirrored at y=810 (got \(maxLiveBot))")
+
         canvas.mouseUp(with: up)
         XCTAssertEqual(canvas.document.strokes.count, 1)
 
