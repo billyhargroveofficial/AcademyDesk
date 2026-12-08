@@ -1,0 +1,526 @@
+/* Тёмная тема для MathAcademy:
+   инвертируем страницу, возвращаем обычные картинки/видео/iframe, а графики /graphics/…
+   и логотипы оставляем с однократной инверсией, чтобы белый фон слился с #1A1A1A,
+   а чёрные оси и сетка графиков стали светлыми с сохранением оттенков кривых. */
+html.mat-dark {
+  filter: invert(0.9) hue-rotate(180deg);
+  background: #fff !important;
+  min-height: 100%;
+  color-scheme: dark;
+  scrollbar-width: thin;
+  scrollbar-color: #959595 #242424;
+}
+html.mat-dark * {
+  scrollbar-width: thin;
+  scrollbar-color: #959595 #242424;
+}
+html.mat-dark input,
+html.mat-dark textarea,
+html.mat-dark select,
+html.mat-dark button {
+  color-scheme: light;
+}
+html.mat-dark img:not([src*="/graphics/"]),
+html.mat-dark video,
+html.mat-dark iframe {
+  filter: invert(1) hue-rotate(180deg);
+}
+/* Фикс белой прямоугольной плашки логотипа на странице входа и в шапке */
+html.mat-dark #logoFrame img,
+html.mat-dark img.logo,
+html.mat-dark #topBarContainer img[src*="logo"],
+html.mat-dark img[src*="math-academy-350-logo"],
+html.mat-dark img[src$="/math-academy-400.png"],
+html.mat-dark img[src*="math-academy-400"] {
+  filter: none !important;
+}
+/* Графики /graphics/: без дополнительного brightness, чтобы белый фон идеально сливался с #1A1A1A */
+html.mat-dark img[src*="/graphics/"] {
+  filter: none !important;
+}
+/* Цветные формулы (colors.js): выводим из инверсии, светлый оттенок ставит скрипт. */
+html.mat-dark .mat-keep {
+  filter: invert(1) hue-rotate(180deg);
+}
+html.mat-dark .mat-keep .mat-keep {
+  filter: none;
+}
+
+/* ============================================================================
+   Универсальная адаптивная вёрстка MathAcademy для узкой колонки (<= 1120px):
+   Работает на ВСЕХ страницах: /learn, /topics/..., задачи/обзоры/уроки/тесты, /courses/...
+   Никакого горизонтального скролла страницы, резиновый верхний прогресс-бар,
+   иконки справа (?, ✕, флаг) всегда внутри видимой ширины!
+   ============================================================================ */
+@media (max-width: 1120px) {
+  html:not([data-ad-page="login"]),
+  html:not([data-ad-page="login"]) body {
+    overflow-x: clip !important;
+    max-width: 100% !important;
+  }
+
+  /* Глобальные обёртки MathAcademy из app.css (были жёстко 1080px / 1000px / 1095px) */
+  html:not([data-ad-page="login"]) #topRibbon,
+  html:not([data-ad-page="login"]) #topBarContainer,
+  html:not([data-ad-page="login"]) #topBar,
+  html:not([data-ad-page="login"]) #wrap,
+  html:not([data-ad-page="login"]) #content,
+  html:not([data-ad-page="login"]) #tabList {
+    box-sizing: border-box !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    min-width: 0 !important;
+    left: 0 !important;
+    right: 0 !important;
+  }
+
+  html:not([data-ad-page="login"]) #wrap {
+    margin-left: 0 !important;
+    margin-right: 0 !important;
+    padding-left: 12px !important;
+    padding-right: 12px !important;
+    padding-bottom: 28px !important;
+  }
+
+  html:not([data-ad-page="login"]) #topBarContainer {
+    padding-left: 12px !important;
+    padding-right: 12px !important;
+  }
+
+  html:not([data-ad-page="login"]) #topBar {
+    position: relative !important;
+    padding-left: 0 !important;
+    padding-right: 0 !important;
+  }
+
+  html:not([data-ad-page="login"]) #topBarContainer > table,
+  html:not([data-ad-page="login"]) #topBar > table {
+    width: 100% !important;
+    max-width: 100% !important;
+    table-layout: auto !important;
+  }
+
+  html:not([data-ad-page="login"]) #headerLinks {
+    width: auto !important;
+    white-space: nowrap !important;
+  }
+
+  html:not([data-ad-page="login"]) #topMenu {
+    right: 12px !important;
+    left: auto !important;
+  }
+
+  html:not([data-ad-page="login"]) #coursesMenu {
+    left: 8px !important;
+    right: 8px !important;
+    width: auto !important;
+    max-width: calc(100vw - 16px) !important;
+    box-sizing: border-box !important;
+    overflow-x: auto !important;
+  }
+
+  /* Убираем фиксированные ширины и гигантские отступы из app.css */
+  html:not([data-ad-page="login"]) div.codeBlock {
+    width: auto !important;
+    max-width: 100% !important;
+    overflow-x: auto !important;
+    box-sizing: border-box !important;
+  }
+
+  html:not([data-ad-page="login"]) div.freeResponseLine,
+  html:not([data-ad-page="login"]) div.freeResponseLine:first-of-type {
+    margin-left: 12px !important;
+    max-width: calc(100% - 12px) !important;
+    box-sizing: border-box !important;
+  }
+
+  html:not([data-ad-page="login"]) div#messageBox,
+  html:not([data-ad-page="login"]) div#processingDialog,
+  html:not([data-ad-page="login"]) div#confirmationDialog,
+  html:not([data-ad-page="login"]) #flagContentDialog {
+    width: auto !important;
+    max-width: calc(100vw - 24px) !important;
+    left: 12px !important;
+    right: 12px !important;
+    box-sizing: border-box !important;
+  }
+
+  html:not([data-ad-page="login"]) div#messageBox-title,
+  html:not([data-ad-page="login"]) div#messageBox-message,
+  html:not([data-ad-page="login"]) div#confirmationDialog-title {
+    width: auto !important;
+    max-width: 100% !important;
+    margin-left: 0 !important;
+    margin-right: 0 !important;
+  }
+
+  /* Локальный скролл для широких дисплейных и блочных формул без раздувания всей страницы */
+  html:not([data-ad-page="login"]) mjx-container[display="true"],
+  html:not([data-ad-page="login"]) .mjpage {
+    max-width: 100% !important;
+    overflow-x: auto !important;
+    overflow-y: hidden !important;
+    padding-bottom: 2px;
+  }
+
+  html:not([data-ad-page="login"]) span.mjpage {
+    display: inline-block !important;
+    vertical-align: middle !important;
+    max-width: 100% !important;
+    overflow-x: auto !important;
+    overflow-y: hidden !important;
+  }
+
+  html:not([data-ad-page="login"]) img {
+    max-width: 100% !important;
+    height: auto !important;
+  }
+
+  /* Страницы курсов (course.css / courses.css) */
+  html[data-ad-page="course"] .main-container,
+  html[data-ad-page="course"] div.topicCourseName,
+  html[data-ad-page="course"] div.courseTopic,
+  html[data-ad-page="course"] div.topicNameFrame,
+  html[data-ad-page="course"] .prerequisiteList,
+  html[data-ad-page="course"] .prerequisitesList {
+    width: 100% !important;
+    max-width: 100% !important;
+    box-sizing: border-box !important;
+  }
+
+  html[data-ad-page="course"] div.courseTopic {
+    display: flex !important;
+    flex-wrap: wrap !important;
+    gap: 6px !important;
+  }
+
+  html[data-ad-page="course"] .assignmetsTable,
+  html[data-ad-page="course"] #assignButton {
+    margin-left: 0 !important;
+  }
+
+  html:not([data-ad-page="login"]) div.menu,
+  html:not([data-ad-page="login"]) div#userMenu,
+  html:not([data-ad-page="login"]) div#adminMenu {
+    max-width: calc(100vw - 24px) !important;
+    box-sizing: border-box !important;
+  }
+
+  html:not([data-ad-page="login"]) div.menuItem,
+  html:not([data-ad-page="login"]) div.menuItemHover,
+  html:not([data-ad-page="login"]) div.menuItemDisabled,
+  html:not([data-ad-page="login"]) div.headerMenuItem {
+    white-space: normal !important;
+    padding-left: 16px !important;
+    padding-right: 16px !important;
+    box-sizing: border-box !important;
+    overflow-wrap: break-word !important;
+  }
+
+  /* ==========================================================================
+     Универсальные маркеры геометрического адаптера (dark.js) — задачи, обзоры,
+     уроки, тесты, прогресс-бар и иконки справа (?, ✕, флаг)
+     ========================================================================== */
+  html[data-ad-narrow] [data-ad-fit="1"] {
+    width: 100% !important;
+    max-width: 100% !important;
+    min-width: 0 !important;
+    box-sizing: border-box !important;
+    overflow-wrap: break-word !important;
+  }
+
+  html[data-ad-narrow] td[data-ad-fit="1"],
+  html[data-ad-narrow] th[data-ad-fit="1"] {
+    width: auto !important;
+  }
+
+  html[data-ad-narrow] table[data-ad-fit="1"] {
+    width: 100% !important;
+    max-width: 100% !important;
+    table-layout: auto !important;
+  }
+
+  html[data-ad-narrow] [data-ad-fixed-fit="1"] {
+    left: 0 !important;
+    right: 0 !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    box-sizing: border-box !important;
+  }
+
+  html[data-ad-narrow] [data-ad-compact-ml="1"] {
+    margin-left: 10px !important;
+  }
+
+  html[data-ad-narrow] [data-ad-compact-pad="1"] {
+    padding-left: 14px !important;
+    padding-right: 14px !important;
+  }
+
+  html[data-ad-narrow] [data-ad-pin-right="1"] {
+    left: auto !important;
+    right: var(--ad-pin-right, 10px) !important;
+    max-width: calc(100vw - 16px) !important;
+  }
+
+  html[data-ad-narrow] [data-ad-scroll-x="1"] {
+    display: block !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    overflow-x: auto !important;
+    box-sizing: border-box !important;
+  }
+
+  /* Резиновая верхняя полоса прогресса задачи (< [===][  ][  ] > ✕) */
+  html[data-ad-narrow] [data-ad-progress-row="1"] {
+    display: flex !important;
+    align-items: center !important;
+    justify-content: space-between !important;
+    gap: 8px !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    min-width: 0 !important;
+    box-sizing: border-box !important;
+    padding-left: 10px !important;
+    padding-right: var(--ad-pad-right, 10px) !important;
+    margin-left: 0 !important;
+    margin-right: 0 !important;
+  }
+
+  html[data-ad-narrow] [data-ad-progress-row="1"] > * {
+    flex-shrink: 0 !important;
+    margin-left: 0 !important;
+    margin-right: 0 !important;
+  }
+
+  html[data-ad-narrow] [data-ad-progress-row="1"] > :has([data-ad-progress-track="1"]),
+  html[data-ad-narrow] [data-ad-progress-row="1"] > [data-ad-progress-track="1"] {
+    flex: 1 1 auto !important;
+    flex-shrink: 1 !important;
+    min-width: 0 !important;
+    width: auto !important;
+  }
+
+  html[data-ad-narrow] [data-ad-progress-track="1"] {
+    display: flex !important;
+    align-items: center !important;
+    gap: 3px !important;
+    flex: 1 1 auto !important;
+    width: auto !important;
+    max-width: 100% !important;
+    min-width: 0 !important;
+    margin-left: 0 !important;
+    margin-right: 0 !important;
+    box-sizing: border-box !important;
+  }
+
+  html[data-ad-narrow] [data-ad-progress-seg="1"] {
+    flex: 1 1 0 !important;
+    width: auto !important;
+    min-width: 6px !important;
+    max-width: 100% !important;
+    margin-left: 0 !important;
+    margin-right: 0 !important;
+    box-sizing: border-box !important;
+  }
+
+  /* 1. Главная /learn: новые уроки -> статистика XP/курса -> история пройденных */
+  html[data-ad-page="learn"] #container {
+    display: flex !important;
+    flex-direction: column !important;
+    gap: 14px !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    min-width: 0 !important;
+    box-sizing: border-box !important;
+  }
+
+  html[data-ad-page="learn"] #container > #taskAnswersFrame {
+    order: 0 !important;
+    margin-left: 0 !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    box-sizing: border-box !important;
+  }
+
+  html[data-ad-page="learn"] #container > #incompleteTasks {
+    order: 1 !important;
+    margin-left: 0 !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    box-sizing: border-box !important;
+  }
+
+  html[data-ad-page="learn"] #container > #sidebar {
+    order: 2 !important;
+    float: none !important;
+    position: relative !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    margin: 4px 0 0 !important;
+    box-sizing: border-box !important;
+  }
+
+  html[data-ad-page="learn"] #container > #completedTasks {
+    order: 3 !important;
+    margin-left: 0 !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    margin-top: 4px !important;
+    box-sizing: border-box !important;
+  }
+
+  html[data-ad-page="learn"] .taskUnlocked,
+  html[data-ad-page="learn"] .taskCompleted,
+  html[data-ad-page="learn"] .taskLocked,
+  html[data-ad-page="learn"] .completedTasksDate {
+    width: 100% !important;
+    max-width: 100% !important;
+    box-sizing: border-box !important;
+  }
+
+  html[data-ad-page="learn"] #sidebar .sidebarFrame,
+  html[data-ad-page="learn"] #sidebar #courseFrame,
+  html[data-ad-page="learn"] #sidebar #courseHeader,
+  html[data-ad-page="learn"] #sidebar #estimatedCompletion,
+  html[data-ad-page="learn"] #sidebar #xpFrame,
+  html[data-ad-page="learn"] #sidebar #leaderboardFrame {
+    width: 100% !important;
+    max-width: 100% !important;
+    box-sizing: border-box !important;
+    overflow: visible !important;
+  }
+
+  html[data-ad-page="learn"] #courseHeader table,
+  html[data-ad-page="learn"] #xpFrame table,
+  html[data-ad-page="learn"] #leaderboardFrame table {
+    width: 100% !important;
+    max-width: 100% !important;
+  }
+
+  /* 2. Повторение / справочник темы (/topics/...): оглавление СВЕРХУ, контент на 100% ширины СНИЗУ */
+  html[data-ad-page="topic"] #content {
+    display: flex !important;
+    flex-direction: column !important;
+    gap: 14px !important;
+  }
+
+  html[data-ad-page="topic"] #content > #sidebar {
+    order: 0 !important;
+    float: none !important;
+    position: relative !important;
+    top: auto !important;
+    left: auto !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    height: auto !important;
+    margin: 0 !important;
+    box-sizing: border-box !important;
+  }
+
+  html[data-ad-page="topic"] #sidebar .sidebarFrame {
+    width: 100% !important;
+    max-width: 100% !important;
+    box-sizing: border-box !important;
+  }
+
+  html[data-ad-page="topic"] #content > #lessonContent {
+    order: 1 !important;
+    float: none !important;
+    margin-left: 0 !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    min-width: 0 !important;
+    box-sizing: border-box !important;
+  }
+
+  html[data-ad-page="topic"] #lessonContent .step,
+  html[data-ad-page="topic"] #lessonContent .stepName,
+  html[data-ad-page="topic"] #lessonContent .stepContent,
+  html[data-ad-page="topic"] #lessonContent .example,
+  html[data-ad-page="topic"] #lessonContent .explanation,
+  html[data-ad-page="topic"] #lessonContent .question {
+    width: auto !important;
+    max-width: 100% !important;
+    box-sizing: border-box !important;
+    overflow-wrap: anywhere !important;
+  }
+}
+
+/* Ультра-компактная колонка (<= 560px): экономим каждый пиксель в шапке и полях */
+@media (max-width: 560px) {
+  html:not([data-ad-page="login"]) #wrap {
+    padding-left: 8px !important;
+    padding-right: 8px !important;
+  }
+  html:not([data-ad-page="login"]) #topBarContainer {
+    padding-left: 8px !important;
+    padding-right: 8px !important;
+  }
+  html:not([data-ad-page="login"]) div#headerLinks {
+    left: 6px !important;
+  }
+  html:not([data-ad-page="login"]) a.headerLink {
+    margin-right: 8px !important;
+    padding-left: 5px !important;
+    padding-right: 5px !important;
+    font-size: 12.5px !important;
+  }
+  html:not([data-ad-page="login"]) img.logo {
+    max-width: 104px !important;
+  }
+  html:not([data-ad-page="login"]) div#userHeader {
+    margin-right: 0 !important;
+    width: 32px !important;
+    height: 32px !important;
+    line-height: 32px !important;
+    font-size: 13px !important;
+  }
+}
+
+/* Адаптивная страница входа для узкой левой колонки */
+@media (max-width: 480px) {
+  html[data-ad-page="login"] body #wrap {
+    box-sizing: border-box !important;
+    width: 100% !important;
+    min-width: 0 !important;
+    margin: 24px auto 0 !important;
+    padding-inline: clamp(12px, 4vw, 20px) !important;
+  }
+  html[data-ad-page="login"] #logoFrame img {
+    max-width: 100% !important;
+    height: auto !important;
+  }
+  html[data-ad-page="login"] #errorMessage,
+  html[data-ad-page="login"] #usernameOrEmailFrame,
+  html[data-ad-page="login"] #passwordFrame {
+    width: 100% !important;
+    box-sizing: border-box !important;
+  }
+  html[data-ad-page="login"] #passwordFrame {
+    display: flex !important;
+    align-items: baseline !important;
+    gap: 8px !important;
+  }
+  html[data-ad-page="login"] #usernameOrEmail {
+    width: 100% !important;
+  }
+  html[data-ad-page="login"] #password {
+    flex: 1 !important;
+    min-width: 0 !important;
+    width: 0 !important;
+  }
+  html[data-ad-page="login"] .forgotLink {
+    flex: none !important;
+  }
+  html[data-ad-page="login"] #buttonBar {
+    display: grid !important;
+    grid-template-columns: 1fr 1fr !important;
+    gap: 8px !important;
+  }
+  html[data-ad-page="login"] #buttonBar > input,
+  html[data-ad-page="login"] #buttonBar > a {
+    width: 100% !important;
+    box-sizing: border-box !important;
+  }
+}

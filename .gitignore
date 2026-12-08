@@ -1,0 +1,11 @@
+.build/
+.swiftpm/
+build/
+.DS_Store
+*.xcuserdata
+*.xcworkspace/xcuserdata
+*.board/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+config.local.js

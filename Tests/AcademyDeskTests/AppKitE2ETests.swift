@@ -1,0 +1,1409 @@
+@testable import AcademyDesk
+import AcademyDeskCore
+import AppKit
+import SwiftUI
+import WebKit
+import XCTest
+
+@MainActor
+final class AppKitE2ETests: XCTestCase {
+    private static var appInitialized = false
+
+    override func setUp() async throws {
+        if !Self.appInitialized {
+            let app = NSApplication.shared
+            app.setActivationPolicy(.accessory)
+            Self.appInitialized = true
+        }
+    }
+
+    private var testBaseDir: URL {
+        ProcessInfo.processInfo.environment["ACADEMYDESK_TEST_DIR"]
+            .map { URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? FileManager.default.temporaryDirectory
+    }
+
+    private func makeTempDir(_ label: String) -> URL {
+        let dir = testBaseDir.appendingPathComponent("ad-e2e-\(label)-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private func makeTestWindow(size: CGSize = CGSize(width: 800, height: 640), borderless: Bool = false) -> NSWindow {
+        let win = NSWindow(
+            contentRect: NSRect(origin: .zero, size: size),
+            styleMask: borderless ? [.borderless] : [.titled, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        // CRITICAL under ARC: prevent NSWindow.close() from double-releasing the window!
+        win.isReleasedWhenClosed = false
+        return win
+    }
+
+    private func makeTestCache() throws -> (TranslationCache, URL) {
+        let dir = makeTempDir("cache")
+        let cache = try TranslationCache(databaseURL: dir.appendingPathComponent("t.sqlite"))
+        return (cache, dir)
+    }
+
+    private func makeTestCGImage(color: (CGFloat, CGFloat, CGFloat) = (0.12, 0.45, 0.88)) -> CGImage {
+        let ctx = CGContext(
+            data: nil, width: 160, height: 90, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        ctx.setFillColor(CGColor(srgbRed: color.0, green: color.1, blue: color.2, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: 160, height: 90))
+        ctx.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.92))
+        ctx.fill(CGRect(x: 18, y: 38, width: 124, height: 8))
+        ctx.fill(CGRect(x: 34, y: 56, width: 92, height: 6))
+        return ctx.makeImage()!
+    }
+
+    private func drawStroke(on canvas: InfiniteCanvasView, in win: NSWindow, from a: NSPoint, to b: NSPoint, t: TimeInterval) {
+        let down = NSEvent.mouseEvent(
+            with: .leftMouseDown, location: a, modifierFlags: [],
+            timestamp: t, windowNumber: win.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 0.5
+        )!
+        let drag = NSEvent.mouseEvent(
+            with: .leftMouseDragged, location: b, modifierFlags: [],
+            timestamp: t + 0.04, windowNumber: win.windowNumber, context: nil, eventNumber: 2, clickCount: 1, pressure: 0.5
+        )!
+        let up = NSEvent.mouseEvent(
+            with: .leftMouseUp, location: b, modifierFlags: [],
+            timestamp: t + 0.08, windowNumber: win.windowNumber, context: nil, eventNumber: 3, clickCount: 1, pressure: 0.0
+        )!
+        canvas.mouseDown(with: down)
+        canvas.mouseDragged(with: drag)
+        canvas.mouseUp(with: up)
+    }
+
+    private func drawCurve(on canvas: InfiniteCanvasView, in win: NSWindow, points: [NSPoint], t: TimeInterval) {
+        guard let first = points.first, let last = points.last, points.count >= 2 else { return }
+        let down = NSEvent.mouseEvent(
+            with: .leftMouseDown, location: first, modifierFlags: [],
+            timestamp: t, windowNumber: win.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 0.5
+        )!
+        canvas.mouseDown(with: down)
+        for (i, pt) in points.dropFirst().enumerated() {
+            let drag = NSEvent.mouseEvent(
+                with: .leftMouseDragged, location: pt, modifierFlags: [],
+                timestamp: t + Double(i + 1) * 0.015, windowNumber: win.windowNumber, context: nil, eventNumber: i + 2, clickCount: 1, pressure: 0.5
+            )!
+            canvas.mouseDragged(with: drag)
+        }
+        let up = NSEvent.mouseEvent(
+            with: .leftMouseUp, location: last, modifierFlags: [],
+            timestamp: t + Double(points.count) * 0.015, windowNumber: win.windowNumber, context: nil, eventNumber: 99, clickCount: 1, pressure: 0.0
+        )!
+        canvas.mouseUp(with: up)
+    }
+
+    // MARK: - 1. Window Free Resize & Splitters
+
+    func testWindowFreeResizeAndIndependentFloatingIslands() throws {
+        let (cache, dir) = try makeTestCache()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let settings = AppSettings.makeForTesting()
+        settings.academyIslandWidth = 560
+        settings.calculatorIslandWidth = 380
+        settings.calculatorMode = .scientific
+
+        let wc = WorkspaceWindowController(settings: settings, cache: cache)
+        guard let win = wc.window else { XCTFail("No window"); return }
+        win.layoutIfNeeded()
+
+        win.setFrame(NSRect(x: 100, y: 100, width: 1760, height: 960), display: false)
+        win.layoutIfNeeded()
+        XCTAssertEqual(win.frame.width, 1760, accuracy: 2)
+        XCTAssertEqual(win.frame.height, 960, accuracy: 2)
+        // Verify BOTH left islands scale horizontally independently!
+        XCTAssertEqual(wc.academyIslandView.frame.width, 560, accuracy: 2)
+        XCTAssertEqual(wc.calculatorIslandView.frame.width, 380, accuracy: 2)
+        XCTAssertNotEqual(wc.academyIslandView.frame.width, wc.calculatorIslandView.frame.width)
+
+        // Independent horizontal resize of Calculator island must NOT change MathAcademy island width!
+        wc.calculatorIslandView.onHorizontalResizeBegan?()
+        wc.calculatorIslandView.onHorizontalResizeChanged?(110)
+        win.layoutIfNeeded()
+        XCTAssertEqual(wc.calculatorIslandView.frame.width, 490, accuracy: 2)
+        XCTAssertEqual(wc.academyIslandView.frame.width, 560, accuracy: 2)
+
+        win.setFrame(NSRect(x: 100, y: 100, width: 860, height: 580), display: false)
+        win.layoutIfNeeded()
+        XCTAssertEqual(win.frame.width, 860, accuracy: 2)
+        XCTAssertEqual(win.frame.height, 580, accuracy: 2)
+
+        win.close()
+    }
+
+    // MARK: - 2. Synchronous Undo/Redo Grouping, Pan & Focus Preservation
+
+    func testCanvasDrawUndoRedoAndPanPreservesFocus() throws {
+        let win = makeTestWindow(size: CGSize(width: 800, height: 600))
+        defer { win.close() }
+
+        let canvas = InfiniteCanvasView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
+        let otherField = NSTextField(frame: NSRect(x: 0, y: 0, width: 100, height: 24))
+        win.contentView?.addSubview(canvas)
+        win.contentView?.addSubview(otherField)
+        win.makeFirstResponder(otherField)
+
+        // Pan must move camera without phantom strokes or stealing focus
+        let startCenter = canvas.document.camera.center
+        canvas.activeTool = .hand
+        drawStroke(on: canvas, in: win, from: NSPoint(x: 200, y: 300), to: NSPoint(x: 320, y: 360), t: 1.0)
+        XCTAssertNotEqual(canvas.document.camera.center, startCenter)
+        XCTAssertEqual(canvas.document.strokes.count, 0)
+        XCTAssertTrue(win.firstResponder === otherField || win.firstResponder === otherField.currentEditor())
+
+        // Two synchronous strokes in the SAME run loop turn MUST undo/redo independently (2 -> 1 -> 0 -> 1 -> 2)!
+        canvas.activeTool = .pen
+        drawStroke(on: canvas, in: win, from: NSPoint(x: 150, y: 250), to: NSPoint(x: 280, y: 320), t: 2.0)
+        drawStroke(on: canvas, in: win, from: NSPoint(x: 150, y: 350), to: NSPoint(x: 280, y: 420), t: 3.0)
+        XCTAssertEqual(canvas.document.strokes.count, 2)
+        let firstID = canvas.document.strokes[0].id
+        let secondID = canvas.document.strokes[1].id
+
+        canvas.undo(nil)
+        XCTAssertEqual(canvas.document.strokes.count, 1)
+        XCTAssertEqual(canvas.document.strokes.first?.id, firstID)
+
+        canvas.undo(nil)
+        XCTAssertEqual(canvas.document.strokes.count, 0)
+
+        canvas.redo(nil)
+        XCTAssertEqual(canvas.document.strokes.count, 1)
+        XCTAssertEqual(canvas.document.strokes.first?.id, firstID)
+
+        canvas.redo(nil)
+        XCTAssertEqual(canvas.document.strokes.count, 2)
+        XCTAssertEqual(canvas.document.strokes.last?.id, secondID)
+
+        canvas.selectAll(nil)
+        canvas.copy(nil)
+        canvas.paste(nil)
+        XCTAssertEqual(canvas.document.strokes.count, 4)
+
+        canvas.selectAll(nil)
+        canvas.delete(nil)
+        XCTAssertEqual(canvas.document.strokes.count, 0)
+    }
+
+    // MARK: - 3. Formula Peek Mode (Floating Blurred Overlay: Read-Only Pan/Zoom + Lesson Pass-Through)
+
+    func testFormulaPeekReadOnlyPanZoomAndPassThrough() throws {
+        let dir = makeTempDir("formula-peek")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = try BoardLibraryStore(rootURL: dir)
+        let vc = CanvasWorkspaceViewController(settings: AppSettings.makeForTesting(), customStore: store)
+        let win = makeTestWindow(size: CGSize(width: 800, height: 640))
+        defer { win.close() }
+        win.contentViewController = vc
+        win.layoutIfNeeded()
+
+        // Seed Formulas with 1 stroke via Edit mode, then close back to Collapsed
+        vc.enterFormulaEditMode(animated: false)
+        win.layoutIfNeeded()
+        drawStroke(on: vc.formulasCanvasView, in: win, from: NSPoint(x: 220, y: 260), to: NSPoint(x: 420, y: 310), t: 1.0)
+        XCTAssertEqual(vc.formulasCanvasView.document.strokes.count, 1)
+        XCTAssertTrue(vc.finishFormulaEditAndCollapse(animated: false))
+        XCTAssertEqual(vc.formulaPresentation, .collapsed)
+        XCTAssertTrue(vc.formulaPeekOverlay.isHidden)
+
+        // Open Floating Formula Peek via toggle (same action as `∑` button & ⌘⇧F)
+        win.makeFirstResponder(vc.lessonCanvasView)
+        vc.openFormulaPeek(animated: false)
+        win.layoutIfNeeded()
+
+        XCTAssertEqual(vc.formulaPresentation, .peek)
+        XCTAssertFalse(vc.formulaPeekOverlay.isHidden)
+        XCTAssertFalse(vc.lessonCanvasView.isHidden)
+        XCTAssertTrue(vc.formulasCanvasView.isReadOnlyPeek)
+        XCTAssertFalse(vc.formulasCanvasView.isOpaque)
+        XCTAssertTrue(vc.formulasCanvasView.superview === vc.formulaPeekOverlay.canvasHostView)
+        XCTAssertTrue(win.firstResponder === vc.lessonCanvasView, "Opening Peek must not steal focus from Lesson!")
+
+        // Left-drag inside Peek MUST pan Formulas camera ONLY, draw ZERO new strokes, and NOT erase even if Eraser tool is selected!
+        vc.formulasCanvasView.activeTool = .eraser
+        let peekFrameInWin = vc.formulasCanvasView.convert(vc.formulasCanvasView.bounds, to: nil)
+        let p1 = NSPoint(x: peekFrameInWin.midX - 40, y: peekFrameInWin.midY)
+        let p2 = NSPoint(x: peekFrameInWin.midX + 60, y: peekFrameInWin.midY - 30)
+        let beforeFormulaCenter = vc.formulasCanvasView.document.camera.center
+        let beforeLessonCenter = vc.lessonCanvasView.document.camera.center
+
+        drawStroke(on: vc.formulasCanvasView, in: win, from: p1, to: p2, t: 2.0)
+
+        XCTAssertNotEqual(vc.formulasCanvasView.document.camera.center, beforeFormulaCenter, "Left-drag in Peek must pan Formulas")
+        XCTAssertEqual(vc.lessonCanvasView.document.camera.center, beforeLessonCenter, "Panning Peek must not move Lesson camera")
+        XCTAssertEqual(vc.formulasCanvasView.document.strokes.count, 1, "Peek must be strictly read-only (no drawing or erasing!)")
+        XCTAssertTrue(win.firstResponder === vc.lessonCanvasView, "Panning Peek must preserve Lesson focus")
+
+        // Zoom in Peek
+        vc.formulasCanvasView.setZoomPercent(125)
+        XCTAssertEqual(vc.formulasCanvasView.document.camera.zoom, 1.25, accuracy: 0.01)
+
+        // Meanwhile, drawing on Lesson outside Peek works seamlessly and Peek remains open!
+        vc.lessonCanvasView.activeTool = .pen
+        drawStroke(on: vc.lessonCanvasView, in: win, from: NSPoint(x: 60, y: 120), to: NSPoint(x: 200, y: 200), t: 3.0)
+        XCTAssertEqual(vc.lessonCanvasView.document.strokes.count, 1)
+        XCTAssertEqual(vc.formulaPresentation, .peek)
+
+        // Click `∑` toggle again -> collapses Peek cleanly
+        vc.toggleFormulaReferenceAction()
+        XCTAssertEqual(vc.formulaPresentation, .collapsed)
+    }
+
+    // MARK: - 4. Edit Mode, Independent Undo/Camera, Save Failure Guard & Disk Persistence
+
+    func testFormulaEditModeIndependentUndoSaveFailureAndPersistence() throws {
+        let dir = makeTempDir("formula-edit")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = try BoardLibraryStore(rootURL: dir)
+        let vc = CanvasWorkspaceViewController(settings: AppSettings.makeForTesting(), customStore: store)
+        let win = makeTestWindow(size: CGSize(width: 800, height: 640))
+        defer { win.close() }
+        win.contentViewController = vc
+        win.layoutIfNeeded()
+
+        // Lesson A: zoom 150%, draw 2 strokes, undo 1
+        let lessonA = vc.createNewLesson(suggestedTitle: "Урок A")
+        XCTAssertNotNil(lessonA)
+        vc.lessonCanvasView.setZoomPercent(150)
+        drawStroke(on: vc.lessonCanvasView, in: win, from: NSPoint(x: 100, y: 200), to: NSPoint(x: 240, y: 240), t: 1.0)
+        drawStroke(on: vc.lessonCanvasView, in: win, from: NSPoint(x: 100, y: 280), to: NSPoint(x: 240, y: 320), t: 2.0)
+        XCTAssertEqual(vc.lessonCanvasView.document.strokes.count, 2)
+        vc.lessonCanvasView.undo(nil)
+        XCTAssertEqual(vc.lessonCanvasView.document.strokes.count, 1)
+
+        // Open Peek -> zoom to 75% -> click Edit -> SAME formulasCanvasView instance & camera preserved!
+        let formulasRef = vc.formulasCanvasView!
+        vc.openFormulaPeek(animated: false)
+        vc.formulasCanvasView.setZoomPercent(75)
+        vc.enterFormulaEditMode(animated: false)
+        win.layoutIfNeeded()
+
+        XCTAssertEqual(vc.formulaPresentation, .editing)
+        XCTAssertTrue(vc.formulasCanvasView === formulasRef, "Must reparent the exact same InfiniteCanvasView instance")
+        XCTAssertFalse(vc.formulasCanvasView.isReadOnlyPeek)
+        XCTAssertTrue(vc.formulasCanvasView.isOpaque)
+        XCTAssertFalse(vc.formulasEditBanner.isHidden)
+        XCTAssertTrue(vc.lessonCanvasView.isHidden)
+        XCTAssertEqual(vc.formulasCanvasView.document.camera.zoom, 0.75, accuracy: 0.01)
+
+        // Draw 2 strokes on Formulas, undo 1
+        drawStroke(on: vc.formulasCanvasView, in: win, from: NSPoint(x: 140, y: 180), to: NSPoint(x: 340, y: 260), t: 3.0)
+        drawStroke(on: vc.formulasCanvasView, in: win, from: NSPoint(x: 140, y: 300), to: NSPoint(x: 340, y: 380), t: 4.0)
+        XCTAssertEqual(vc.formulasCanvasView.document.strokes.count, 2)
+        vc.formulasCanvasView.undo(nil)
+        XCTAssertEqual(vc.formulasCanvasView.document.strokes.count, 1)
+
+        // Inject save error on Done -> MUST stay in .editing so work is never silently lost!
+        vc.debugFailNextFormulaSave = true
+        XCTAssertFalse(vc.finishFormulaEditAndCollapse(animated: false))
+        XCTAssertEqual(vc.formulaPresentation, .editing)
+        XCTAssertEqual(vc.formulasCanvasView.document.strokes.count, 1)
+
+        // Retry Done -> saves atomically and closes cleanly back to Lesson A!
+        XCTAssertTrue(vc.finishFormulaEditAndCollapse(animated: false))
+        XCTAssertEqual(vc.formulaPresentation, .collapsed)
+        XCTAssertTrue(vc.formulasEditBanner.isHidden)
+        XCTAssertFalse(vc.lessonCanvasView.isHidden)
+
+        // Lesson A still has 150% zoom and Redo restores its 2nd stroke!
+        XCTAssertEqual(vc.lessonCanvasView.document.camera.zoom, 1.5, accuracy: 0.01)
+        vc.activeCanvasView.redo(nil)
+        XCTAssertEqual(vc.lessonCanvasView.document.strokes.count, 2)
+
+        // Flush Lesson A and verify BOTH packages persisted on disk via a brand-new BoardLibraryStore!
+        vc.flushAllDirtySessions()
+        let freshStore = try BoardLibraryStore(rootURL: dir)
+        let reloadedA = try freshStore.openDocument(at: lessonA!.url)
+        let reloadedF = try freshStore.openDocument(at: vc.formulaEntry!.url)
+        XCTAssertEqual(reloadedA.strokes.count, 2)
+        XCTAssertEqual(reloadedA.camera.zoom, 1.5, accuracy: 0.01)
+        XCTAssertEqual(reloadedF.strokes.count, 1)
+        XCTAssertEqual(reloadedF.camera.zoom, 0.75, accuracy: 0.01)
+    }
+
+    // MARK: - 5. Single-Owner Huion HID Routing Between Floating Peek & Lesson Canvas
+
+    func testHuionRoutesToExactlyOneOwner() throws {
+        let dir = makeTempDir("huion-route")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = try BoardLibraryStore(rootURL: dir)
+        let vc = CanvasWorkspaceViewController(settings: AppSettings.makeForTesting(), customStore: store)
+        let win = makeTestWindow(size: CGSize(width: 800, height: 640))
+        defer { win.close() }
+        win.contentViewController = vc
+        win.layoutIfNeeded()
+
+        vc.openFormulaPeek(animated: false)
+        win.layoutIfNeeded()
+
+        let peekRect = vc.formulasCanvasView.convert(vc.formulasCanvasView.bounds, to: nil)
+        let insidePeekStart = NSPoint(x: peekRect.midX, y: peekRect.midY)
+        let insidePeekMove = NSPoint(x: peekRect.midX + 50, y: peekRect.midY - 30)
+        let outsidePeekStart = NSPoint(x: 90, y: 200)
+        let outsidePeekMove = NSPoint(x: 150, y: 240)
+        let editBtnRect = vc.formulaPeekOverlay.editButton.convert(vc.formulaPeekOverlay.editButton.bounds, to: nil)
+        let onEditBtn = NSPoint(x: editBtnRect.midX, y: editBtnRect.midY)
+
+        func broadcast(_ snap: HuionPenSnapshot, at pt: NSPoint) {
+            vc.lessonCanvasView.handleHuionSnapshot(snap, windowPoint: pt)
+            vc.formulasCanvasView.handleHuionSnapshot(snap, windowPoint: pt)
+        }
+
+        // 1. Hover with lowerButton held -> NEITHER canvas pans!
+        let f0 = vc.formulasCanvasView.document.camera.center
+        let l0 = vc.lessonCanvasView.document.camera.center
+        broadcast(HuionPenSnapshot(inRange: true, tipContact: false, lowerButton: true, upperButton: false, hasValidReport: true), at: insidePeekStart)
+        broadcast(HuionPenSnapshot(inRange: true, tipContact: false, lowerButton: true, upperButton: false, hasValidReport: true), at: insidePeekMove)
+        XCTAssertEqual(vc.formulasCanvasView.document.camera.center, f0)
+        XCTAssertEqual(vc.lessonCanvasView.document.camera.center, l0)
+
+        // 2. Touch with lowerButton INSIDE Peek -> ONLY Formulas pans, Lesson stays completely fixed!
+        broadcast(HuionPenSnapshot(inRange: true, tipContact: true, lowerButton: true, upperButton: false, hasValidReport: true), at: insidePeekStart)
+        broadcast(HuionPenSnapshot(inRange: true, tipContact: true, lowerButton: true, upperButton: false, hasValidReport: true), at: insidePeekMove)
+        broadcast(HuionPenSnapshot(inRange: true, tipContact: false, lowerButton: false, upperButton: false, hasValidReport: true), at: insidePeekMove)
+        XCTAssertNotEqual(vc.formulasCanvasView.document.camera.center, f0, "Peek must pan when Huion touches inside Peek")
+        XCTAssertEqual(vc.lessonCanvasView.document.camera.center, l0, "Lesson underneath Peek MUST NOT pan!")
+
+        // 3. Touch with lowerButton OUTSIDE Peek -> ONLY Lesson pans, Formulas stays fixed!
+        let f1 = vc.formulasCanvasView.document.camera.center
+        broadcast(HuionPenSnapshot(inRange: true, tipContact: true, lowerButton: true, upperButton: false, hasValidReport: true), at: outsidePeekStart)
+        broadcast(HuionPenSnapshot(inRange: true, tipContact: true, lowerButton: true, upperButton: false, hasValidReport: true), at: outsidePeekMove)
+        broadcast(HuionPenSnapshot(inRange: true, tipContact: false, lowerButton: false, upperButton: false, hasValidReport: true), at: outsidePeekMove)
+        XCTAssertEqual(vc.formulasCanvasView.document.camera.center, f1, "Peek must not move when Huion touches Lesson")
+        XCTAssertNotEqual(vc.lessonCanvasView.document.camera.center, l0, "Lesson must pan when Huion touches outside Peek")
+
+        // 4. Touch over Edit button -> NEITHER canvas pans!
+        let l1 = vc.lessonCanvasView.document.camera.center
+        broadcast(HuionPenSnapshot(inRange: true, tipContact: true, lowerButton: true, upperButton: false, hasValidReport: true), at: onEditBtn)
+        broadcast(HuionPenSnapshot(inRange: true, tipContact: true, lowerButton: true, upperButton: false, hasValidReport: true), at: NSPoint(x: onEditBtn.x + 30, y: onEditBtn.y))
+        broadcast(HuionPenSnapshot(inRange: true, tipContact: false, lowerButton: false, upperButton: false, hasValidReport: true), at: onEditBtn)
+        XCTAssertEqual(vc.formulasCanvasView.document.camera.center, f1)
+        XCTAssertEqual(vc.lessonCanvasView.document.camera.center, l1)
+    }
+
+    // MARK: - 6. Snip-to-Board Targeting Across Mode & Lesson Switches
+
+    func testSnipTargetingAcrossEditAndLessonSwitches() throws {
+        let dir = makeTempDir("snip-target")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = try BoardLibraryStore(rootURL: dir)
+        let vc = CanvasWorkspaceViewController(settings: AppSettings.makeForTesting(), customStore: store)
+        let win = makeTestWindow(size: CGSize(width: 800, height: 640))
+        defer { win.close() }
+        win.contentViewController = vc
+        win.layoutIfNeeded()
+
+        let lessonA = vc.createNewLesson(suggestedTitle: "Урок A")!
+
+        // Case 1: Start Snip while in Formula Edit mode -> exit to Collapsed -> complete Snip -> lands on Formulas!
+        vc.enterFormulaEditMode(animated: false)
+        let formulaTarget = vc.captureSnipTarget()
+        XCTAssertTrue(vc.finishFormulaEditAndCollapse(animated: false))
+        vc.insertSnippedImage(makeTestCGImage(), logicalSize: CGSize(width: 160, height: 90), into: formulaTarget)
+        XCTAssertEqual(vc.formulasCanvasView.document.images.count, 1)
+        XCTAssertEqual(vc.lessonCanvasView.document.images.count, 0)
+
+        // Case 2: Start Snip on Lesson A while Formula Peek is open -> switch to Lesson B before completion -> lands on Lesson A on disk!
+        vc.openFormulaPeek(animated: false)
+        let lessonATarget = vc.captureSnipTarget()
+        XCTAssertEqual(lessonATarget?.boardID, lessonA.id)
+        XCTAssertEqual(lessonATarget?.isFormulas, false)
+        _ = vc.createNewLesson(suggestedTitle: "Урок B")
+        vc.insertSnippedImage(makeTestCGImage(), logicalSize: CGSize(width: 160, height: 90), into: lessonATarget)
+
+        XCTAssertEqual(vc.lessonCanvasView.document.images.count, 0, "Lesson B must stay clean")
+        let reloadedA = try store.openDocument(at: lessonA.url)
+        XCTAssertEqual(reloadedA.images.count, 1, "Delayed Snip must land on Lesson A even after switching to Lesson B!")
+    }
+
+    // MARK: - 7. MathAcademy Tabs & Calculator Tests
+
+    func testMathAcademyTabsLifecycle() throws {
+        let (cache, dir) = try makeTestCache()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let tabsVC = AcademyTabsViewController(settings: AppSettings.makeForTesting(), cache: cache)
+        _ = tabsVC.view
+        XCTAssertEqual(tabsVC.tabs.count, 1)
+        XCTAssertEqual(tabsVC.selectedIndex, 0)
+
+        tabsVC.openNewTab(url: URL(string: "https://mathacademy.com/learn")!, select: true)
+        XCTAssertEqual(tabsVC.tabs.count, 2)
+        XCTAssertEqual(tabsVC.selectedIndex, 1)
+
+        tabsVC.selectPreviousTab()
+        XCTAssertEqual(tabsVC.selectedIndex, 0)
+
+        tabsVC.closeTab(at: 1)
+        XCTAssertEqual(tabsVC.tabs.count, 1)
+        XCTAssertEqual(tabsVC.selectedIndex, 0)
+
+        // Regression for Finder error -50: about:blank & MathAcademy URLs must NEVER be handed to NSWorkspace.shared.open!
+        XCTAssertFalse(AcademyWebViewController.isExternalWebURL(URL(string: "about:blank")!))
+        XCTAssertFalse(AcademyWebViewController.isExternalWebURL(URL(string: "https://mathacademy.com/topics/331")!))
+        XCTAssertTrue(AcademyWebViewController.isExternalWebURL(URL(string: "https://discord.com/invite/math")!))
+    }
+
+    func testCalculatorViewModelFlow() {
+        let vm = CalculatorViewModel()
+        vm.expression = "1/2 + 1/3"
+        if case .value(let val) = vm.evalResult {
+            XCTAssertEqual(val.fractionString, "5/6")
+        } else {
+            XCTFail("Expected 5/6")
+        }
+        vm.commit()
+        XCTAssertEqual(vm.history.count, 1)
+        XCTAssertEqual(vm.lastAns?.fractionString, "5/6")
+
+        vm.memoryAdd()
+        XCTAssertEqual(vm.memory?.fractionString, "5/6")
+        vm.clear()
+        vm.memoryRecall()
+        XCTAssertEqual(vm.expression, "5/6")
+    }
+
+    // MARK: - 8. P0/P1 Regressions: Hit-Testing, Live Popover Anchor, Right-Pinned Tab, Left/Right Calculator & Strict Save
+
+    func testHitTestingTopPillsAndToolDockButtons() throws {
+        let (cache, dir) = try makeTestCache()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let settings = AppSettings.makeForTesting()
+        let wc = WorkspaceWindowController(settings: settings, cache: cache)
+        guard let win = wc.window, let contentView = win.contentView else {
+            XCTFail("Missing workspace window")
+            return
+        }
+        defer { win.close() }
+        win.setFrame(NSRect(x: 80, y: 80, width: 1320, height: 840), display: true)
+        win.layoutIfNeeded()
+        contentView.layoutSubtreeIfNeeded()
+
+        func hitCenter(of target: NSView) -> NSView? {
+            if let themeFrame = contentView.superview {
+                let ptInTheme = target.convert(NSPoint(x: target.bounds.midX, y: target.bounds.midY), to: themeFrame)
+                return themeFrame.hitTest(ptInTheme)
+            }
+            let ptInContent = target.convert(NSPoint(x: target.bounds.midX, y: target.bounds.midY), to: contentView)
+            return contentView.hitTest(ptInContent)
+        }
+
+        // P0 #1: Top-right ∑ and Zoom buttons must NOT be intercepted by top window drag strip
+        let formulasHit = hitCenter(of: wc.boardVC.formulasToggleButton)
+        XCTAssertTrue(formulasHit === wc.boardVC.formulasToggleButton || formulasHit?.isDescendant(of: wc.boardVC.formulasToggleButton) == true,
+                      "∑ button must receive clicks directly, got: \(String(describing: formulasHit))")
+
+        let zoomHit = hitCenter(of: wc.boardVC.zoomMenuButton)
+        XCTAssertTrue(zoomHit === wc.boardVC.zoomMenuButton || zoomHit?.isDescendant(of: wc.boardVC.zoomMenuButton) == true,
+                      "Zoom menu button must receive clicks directly, got: \(String(describing: zoomHit))")
+
+        // P0 #2: Tool Dock buttons (pen, eraser, hand, undo) must NOT be intercepted by highlightCircle
+        for tool in [CanvasTool.pen, .highlighter, .eraser, .select, .hand] {
+            guard let btn = wc.boardVC.dockButton(for: tool) else {
+                XCTFail("Missing dock button for \(tool)")
+                continue
+            }
+            let hit = hitCenter(of: btn)
+            XCTAssertTrue(hit === btn || hit?.isDescendant(of: btn) == true,
+                          "Dock button \(tool) center click swallowed by: \(String(describing: hit))")
+        }
+
+        // Edit Mode: Готово button must receive clicks AND banner must not overlap top-left nav pill even at 820pt!
+        wc.boardVC.enterFormulaEditMode(animated: false)
+        win.setFrame(NSRect(x: 80, y: 80, width: 820, height: 680), display: true)
+        win.layoutIfNeeded()
+        contentView.layoutSubtreeIfNeeded()
+
+        let doneHit = hitCenter(of: wc.boardVC.editDoneButton)
+        XCTAssertTrue(doneHit === wc.boardVC.editDoneButton || doneHit?.isDescendant(of: wc.boardVC.editDoneButton) == true,
+                      "Готово button must receive clicks directly, got: \(String(describing: doneHit))")
+
+        let leftPillFrame = wc.topLeftGlassPill.convert(wc.topLeftGlassPill.bounds, to: contentView)
+        let bannerFrame = wc.boardVC.formulasEditBanner.convert(wc.boardVC.formulasEditBanner.bounds, to: contentView)
+        XCTAssertGreaterThanOrEqual(bannerFrame.minX, leftPillFrame.maxX + 6.0,
+                                    "Edit banner (\(bannerFrame)) must NEVER overlap left nav capsule (\(leftPillFrame)) at 820pt!")
+        XCTAssertTrue(wc.boardVC.finishFormulaEditAndCollapse(animated: false))
+
+        // Cursor hit-test guard: canvas must show crosshair ONLY on open canvas, NEVER over islands or top capsules!
+        win.setFrame(NSRect(x: 80, y: 80, width: 1320, height: 840), display: true)
+        win.layoutIfNeeded()
+        contentView.layoutSubtreeIfNeeded()
+        let openCanvasPt = NSPoint(x: 920, y: 420)
+        XCTAssertTrue(wc.boardVC.lessonCanvasView.isPointerDirectlyOverSelf(windowPoint: openCanvasPt),
+                      "Open canvas point must claim canvas cursor")
+        let overAcademyPt = wc.academyIslandView.convert(NSPoint(x: 120, y: 200), to: nil)
+        XCTAssertFalse(wc.boardVC.lessonCanvasView.isPointerDirectlyOverSelf(windowPoint: overAcademyPt),
+                       "Canvas must NEVER steal cursor over MathAcademy island!")
+        let overTopToolsPt = wc.topToolsGlassPill.convert(NSPoint(x: 30, y: 15), to: nil)
+        XCTAssertFalse(wc.boardVC.lessonCanvasView.isPointerDirectlyOverSelf(windowPoint: overTopToolsPt),
+                       "Canvas must NEVER steal cursor over top glass capsules!")
+        let overDockPt = wc.boardVC.dockContainerView.convert(NSPoint(x: 40, y: 20), to: nil)
+        XCTAssertFalse(wc.boardVC.lessonCanvasView.isPointerDirectlyOverSelf(windowPoint: overDockPt),
+                       "Canvas must NEVER steal cursor over bottom Tool Dock!")
+    }
+
+    func testPopoverAnchorsDirectlyAboveDockButton() throws {
+        let (cache, dir) = try makeTestCache()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let settings = AppSettings.makeForTesting()
+        let wc = WorkspaceWindowController(settings: settings, cache: cache)
+        guard let win = wc.window, let contentView = win.contentView else {
+            XCTFail("Missing workspace window")
+            return
+        }
+        defer {
+            wc.boardVC.activePopover?.close()
+            win.close()
+        }
+        win.setFrame(NSRect(x: 120, y: 120, width: 1280, height: 820), display: true)
+        win.orderFront(nil)
+        win.layoutIfNeeded()
+        contentView.layoutSubtreeIfNeeded()
+
+        // Ensure Pen is active, then click Pen again to open PenOptionsPopover
+        wc.boardVC.lessonCanvasView.activeTool = .pen
+        guard let penBtn = wc.boardVC.dockButton(for: .pen) else {
+            XCTFail("Missing pen button")
+            return
+        }
+        penBtn.performClick(nil)
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.12))
+
+        guard let pop = wc.boardVC.activePopover, pop.isShown,
+              let popWin = pop.contentViewController?.view.window else {
+            XCTFail("Pen popover did not open")
+            return
+        }
+
+        let penInWindow = penBtn.convert(penBtn.bounds, to: nil)
+        let penOnScreen = win.convertToScreen(penInWindow)
+        let popFrame = popWin.frame
+
+        // Popover bottom edge should sit right above the pen button (within 40pt including arrow/shadow), NOT 140pt higher!
+        let verticalGap = popFrame.minY - penOnScreen.maxY
+        let horizontalDelta = abs(popFrame.midX - penOnScreen.midX)
+        print("[PopoverAnchorCheck] penOnScreen=\(penOnScreen) popFrame=\(popFrame) verticalGap=\(verticalGap) horizontalDelta=\(horizontalDelta)")
+        XCTAssertLessThan(verticalGap, 45.0,
+                          "Popover floated too far above Pen button! gap=\(verticalGap)pt (pen=\(penOnScreen), pop=\(popFrame))")
+        XCTAssertGreaterThan(verticalGap, -20.0,
+                             "Popover overlapped Pen button downward! gap=\(verticalGap)pt")
+        XCTAssertLessThan(horizontalDelta, 120.0,
+                          "Popover drifted horizontally away from Pen button! delta=\(horizontalDelta)pt")
+    }
+
+    func testRightPinnedReferenceTabZeroReloadAndFormulaPeekCoexistence() throws {
+        let (cache, dir) = try makeTestCache()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let settings = AppSettings.makeForTesting()
+        let wc = WorkspaceWindowController(settings: settings, cache: cache)
+        guard let win = wc.window, let contentView = win.contentView else {
+            XCTFail("Missing workspace window")
+            return
+        }
+        defer { win.close() }
+        win.setFrame(NSRect(x: 40, y: 40, width: 1460, height: 880), display: true)
+        win.layoutIfNeeded()
+
+        // Open a 2nd reference tab in left MathAcademy island
+        wc.academyTabsVC.openNewTab(url: URL(string: "https://mathacademy.com/topics/331")!, select: true)
+        XCTAssertEqual(wc.academyTabsVC.tabs.count, 2)
+        let refTab = wc.academyTabsVC.tabs[1]
+        let refWebView = refTab.webView!
+
+        // Pin tab #2 to Right Floating Reference Island -> ZERO reload (exact same controller & WKWebView!)
+        let firstTab = wc.academyTabsVC.tabs[0]
+        let firstWebView = firstTab.webView!
+        wc.pinTabToRight(refTab, animated: false)
+        contentView.layoutSubtreeIfNeeded()
+
+        XCTAssertFalse(wc.rightReferenceIslandView.isHidden)
+        XCTAssertEqual(wc.academyTabsVC.tabs.count, 1)
+        XCTAssertTrue(wc.pinnedReferenceVC.pinnedTab === refTab, "Pinned reference tab must reuse the exact live controller")
+        XCTAssertTrue(wc.pinnedReferenceVC.pinnedTab?.webView === refWebView, "Pinned reference tab must NOT reload WKWebView")
+
+        // P0 Regression: Swapping when 1 tab is left and 1 tab is pinned right must cleanly swap BOTH without reload!
+        wc.pinTabToRight(firstTab, animated: false)
+        contentView.layoutSubtreeIfNeeded()
+        XCTAssertTrue(wc.pinnedReferenceVC.pinnedTab === firstTab)
+        XCTAssertTrue(wc.pinnedReferenceVC.pinnedTab?.webView === firstWebView)
+        XCTAssertEqual(wc.academyTabsVC.tabs.count, 1)
+        XCTAssertTrue(wc.academyTabsVC.tabs[0] === refTab)
+        XCTAssertTrue(wc.academyTabsVC.tabs[0].webView === refWebView)
+        // Swap back
+        wc.pinTabToRight(refTab, animated: false)
+        contentView.layoutSubtreeIfNeeded()
+        XCTAssertTrue(wc.pinnedReferenceVC.pinnedTab === refTab)
+
+        // Opening Formula Peek temporarily yields the right slot, and collapsing restores it!
+        wc.boardVC.openFormulaPeek(animated: false)
+        contentView.layoutSubtreeIfNeeded()
+        XCTAssertTrue(wc.rightReferenceIslandView.isHidden, "Right pinned island should yield cleanly while Formula Peek is open")
+
+        wc.boardVC.collapseFormulaPeek(animated: false)
+        contentView.layoutSubtreeIfNeeded()
+        XCTAssertFalse(wc.rightReferenceIslandView.isHidden, "Right pinned island should reappear automatically when Formula Peek closes")
+
+        // Unpin back to Left tab strip -> STILL exact same live WKWebView!
+        wc.unpinRightTabToLeft(animated: false)
+        contentView.layoutSubtreeIfNeeded()
+        XCTAssertTrue(wc.rightReferenceIslandView.isHidden)
+        XCTAssertEqual(wc.academyTabsVC.tabs.count, 2)
+        XCTAssertTrue(wc.academyTabsVC.tabs.contains(where: { $0 === refTab }))
+        XCTAssertTrue(wc.academyTabsVC.tabs.contains(where: { $0.webView === refWebView }))
+    }
+
+    func testAIAssistantRightIslandAndVerticalSplitWithReferenceTab() throws {
+        let (cache, dir) = try makeTestCache()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let settings = AppSettings.makeForTesting()
+        let wc = WorkspaceWindowController(settings: settings, cache: cache)
+        guard let win = wc.window, let contentView = win.contentView else {
+            XCTFail("Missing workspace window")
+            return
+        }
+        defer { win.close() }
+        win.setFrame(NSRect(x: -5000, y: -5000, width: 1460, height: 880), display: true)
+        win.layoutIfNeeded()
+
+        // 1. AI Assistant alone occupies full right height
+        wc.setAIAssistantOpen(true, provider: .chatgpt, animated: false)
+        contentView.layoutSubtreeIfNeeded()
+        XCTAssertFalse(wc.aiAssistantIslandView.isHidden)
+        XCTAssertEqual(wc.aiAssistantVC.currentProvider, .chatgpt)
+        let chatgptWV = wc.aiAssistantVC.activeWebView
+        XCTAssertNotNil(chatgptWV)
+        XCTAssertEqual(chatgptWV?.customUserAgent, AIAssistantViewController.safariUserAgent)
+        XCTAssertGreaterThan(wc.aiAssistantIslandView.frame.height, 700, "Solo AI island should occupy full right height")
+
+        // Switch ChatGPT <-> Gemini with zero reload
+        wc.aiAssistantVC.selectProvider(.gemini, animated: false)
+        let geminiWV = wc.aiAssistantVC.activeWebView
+        XCTAssertNotNil(geminiWV)
+        XCTAssertFalse(geminiWV === chatgptWV)
+        wc.aiAssistantVC.selectProvider(.chatgpt, animated: false)
+        XCTAssertTrue(wc.aiAssistantVC.activeWebView === chatgptWV, "Switching back to ChatGPT must reuse exact live WKWebView")
+
+        // 2. Pin a Reference Tab while AI is open -> Vertical Split (Reference TOP, AI BOTTOM!)
+        wc.academyTabsVC.openNewTab(url: nil, select: true)
+        wc.pinTabToRight(wc.academyTabsVC.tabs[1], animated: false)
+        contentView.layoutSubtreeIfNeeded()
+        XCTAssertFalse(wc.rightReferenceIslandView.isHidden)
+        XCTAssertFalse(wc.aiAssistantIslandView.isHidden)
+        XCTAssertGreaterThan(wc.rightReferenceIslandView.frame.minY, wc.aiAssistantIslandView.frame.maxY - 1,
+                             "Reference Tab must sit cleanly ABOVE AI island in vertical split")
+        XCTAssertEqual(wc.rightReferenceIslandView.frame.minY - wc.aiAssistantIslandView.frame.maxY, 10.0, accuracy: 2.0)
+
+        // Close AI -> Reference Tab expands back to full right height
+        wc.setAIAssistantOpen(false, animated: false)
+        contentView.layoutSubtreeIfNeeded()
+        XCTAssertTrue(wc.aiAssistantIslandView.isHidden)
+        XCTAssertGreaterThan(wc.rightReferenceIslandView.frame.height, 700)
+    }
+
+    func testCalculatorLeftRightDockAndMiddleCorridorClamping() throws {
+        let (cache, dir) = try makeTestCache()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let settings = AppSettings.makeForTesting()
+        settings.calculatorMode = .scientific
+        settings.academyIslandWidth = 540
+        settings.referenceIslandWidth = 480
+        settings.calculatorIslandWidth = 460
+        settings.calculatorDockSide = .left
+
+        let wc = WorkspaceWindowController(settings: settings, cache: cache)
+        guard let win = wc.window, let contentView = win.contentView else {
+            XCTFail("Missing workspace window")
+            return
+        }
+        defer { win.close() }
+        win.setFrame(NSRect(x: 40, y: 40, width: 1460, height: 880), display: true)
+        win.layoutIfNeeded()
+        contentView.layoutSubtreeIfNeeded()
+
+        // Dock Calculator to Bottom-Right
+        wc.setCalculatorDockSide(.right)
+        contentView.layoutSubtreeIfNeeded()
+        XCTAssertEqual(settings.calculatorDockSide, .right)
+        XCTAssertEqual(wc.calculatorIslandView.resizeEdge, .left)
+        XCTAssertGreaterThan(wc.calculatorIslandView.frame.minX, contentView.bounds.midX, "Right-docked Calculator must live on the right half")
+
+        // Pin a right reference tab so BOTH left + right + bottom-right coexist
+        wc.academyTabsVC.openNewTab(url: URL(string: "https://mathacademy.com/topics/331")!, select: true)
+        wc.pinTabToRight(wc.academyTabsVC.tabs[1])
+        contentView.layoutSubtreeIfNeeded()
+
+        // Narrow the window hard -> middle canvas corridor must remain >= 260pt AND wide preferred widths in settings must NOT be destroyed!
+        win.setFrame(NSRect(x: 40, y: 40, width: 920, height: 740), display: true)
+        win.layoutIfNeeded()
+        contentView.layoutSubtreeIfNeeded()
+
+        let leftRightEdge = wc.academyIslandView.frame.maxX
+        let rightLeftEdge = min(wc.rightReferenceIslandView.frame.minX, wc.calculatorIslandView.frame.minX)
+        let corridor = rightLeftEdge - leftRightEdge
+        XCTAssertGreaterThanOrEqual(corridor, 255.0, "Middle canvas corridor must stay usable (>= 260pt), got \(corridor)")
+        XCTAssertEqual(settings.academyIslandWidth, 540, accuracy: 0.5, "Narrowing window must preserve user's preferred wide academy width")
+        XCTAssertEqual(settings.referenceIslandWidth, 480, accuracy: 0.5, "Narrowing window must preserve user's preferred wide reference width")
+
+        // Move Calculator back to Bottom-Left
+        wc.setCalculatorDockSide(.left)
+        contentView.layoutSubtreeIfNeeded()
+        XCTAssertEqual(settings.calculatorDockSide, .left)
+        XCTAssertEqual(wc.calculatorIslandView.resizeEdge, .right)
+        XCTAssertLessThan(wc.calculatorIslandView.frame.maxX, contentView.bounds.midX)
+    }
+
+    func testCorruptBoardProtectionAndStrictSaveBlocking() throws {
+        let dir = makeTempDir("strict-save")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = try BoardLibraryStore(rootURL: dir)
+        let lessonA = try store.createLesson(title: "Урок A")
+        let lessonB = try store.createLesson(title: "Урок B")
+
+        let settings = AppSettings.makeForTesting()
+        let vc = CanvasWorkspaceViewController(settings: settings, customStore: store)
+        let win = makeTestWindow(size: CGSize(width: 900, height: 680))
+        defer { win.close() }
+        win.contentViewController = vc
+        win.layoutIfNeeded()
+
+        vc.openEntry(lessonA)
+        drawCurve(on: vc.lessonCanvasView, in: win, points: [
+            NSPoint(x: 150, y: 200), NSPoint(x: 240, y: 240), NSPoint(x: 320, y: 210)
+        ], t: 1.0)
+        XCTAssertEqual(vc.lessonCanvasView.document.strokes.count, 1)
+
+        // Simulate disk failure on next lesson save: switching to Lesson B must be BLOCKED (keeping Lesson A & its strokes!)
+        vc.debugFailNextLessonSave = true
+        vc.openEntry(lessonB)
+        XCTAssertEqual(vc.activeLessonEntry?.id, lessonA.id, "Failed flush must block switching away from dirty Lesson A")
+        XCTAssertEqual(vc.lessonCanvasView.document.strokes.count, 1)
+
+        // Next switch succeeds cleanly once disk failure is cleared
+        vc.openEntry(lessonB)
+        XCTAssertEqual(vc.activeLessonEntry?.id, lessonB.id)
+    }
+
+    // MARK: - 9. Retina Visual Snapshots (Dark & Light: Calculator, Library, Popovers, 3-Island Workspace, Narrow 820pt Edit)
+
+    func testRenderVisualSnapshotsDarkAndLight() throws {
+        let outDir = testBaseDir.appendingPathComponent("academydesk-visual-v6", isDirectory: true)
+        try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+
+        func snapshot(_ view: NSView, appearance: NSAppearance.Name, size: CGSize, name: String) throws {
+            let win = makeTestWindow(size: size, borderless: true)
+            defer { win.close() }
+            let appAppearance = NSAppearance(named: appearance)
+            NSApp.appearance = appAppearance
+            win.appearance = appAppearance
+            win.backgroundColor = (appearance == .darkAqua)
+                ? NSColor(srgbRed: 0.145, green: 0.149, blue: 0.161, alpha: 1)
+                : NSColor(srgbRed: 0.96, green: 0.96, blue: 0.96, alpha: 1)
+            let container = NSView(frame: NSRect(origin: .zero, size: size))
+            container.wantsLayer = true
+            container.layer?.backgroundColor = win.backgroundColor.cgColor
+            view.frame = container.bounds
+            view.autoresizingMask = [.width, .height]
+            container.addSubview(view)
+            win.contentView = container
+            container.layoutSubtreeIfNeeded()
+            guard let rep = container.bitmapImageRepForCachingDisplay(in: container.bounds) else {
+                XCTFail("Failed bitmap rep for \(name)")
+                return
+            }
+            container.cacheDisplay(in: container.bounds, to: rep)
+            let png = rep.representation(using: .png, properties: [:])
+            XCTAssertNotNil(png)
+            try png?.write(to: outDir.appendingPathComponent("\(name).png"))
+        }
+
+        // 1. Seamless Scientific Calculator inside Liquid Glass (Dark & Light, including tight 250pt height!)
+        let calcVM = CalculatorViewModel()
+        calcVM.expression = "1/2 + 1/3"
+        let settings = AppSettings.makeForTesting()
+        settings.calculatorMode = .scientific
+
+        settings.isDarkMode = true
+        try snapshot(NSHostingView(rootView: CalculatorPanelView(vm: calcVM, settings: settings, onSetMode: { _ in }, onToggleDockSide: {})), appearance: .darkAqua, size: CGSize(width: 430, height: 250), name: "calc_compact_dark")
+        settings.isDarkMode = false
+        try snapshot(NSHostingView(rootView: CalculatorPanelView(vm: calcVM, settings: settings, onSetMode: { _ in }, onToggleDockSide: {})), appearance: .aqua, size: CGSize(width: 430, height: 250), name: "calc_compact_light")
+
+        // 2. Tool Popovers (Pen with high-contrast checkmark + Eraser)
+        let penPop = NSHostingView(rootView: PenOptionsPopoverView(
+            isHighlighter: false,
+            isDarkMode: true,
+            selectedWidth: 2.5,
+            selectedColor: .primary,
+            onSelectWidth: { _ in },
+            onSelectColor: { _ in }
+        ))
+        try snapshot(penPop, appearance: .darkAqua, size: CGSize(width: 244, height: 150), name: "popover_pen_dark")
+
+        let eraserPop = NSHostingView(rootView: EraserOptionsPopoverView(
+            selectedKind: .object,
+            onSelectKind: { _ in }
+        ))
+        try snapshot(eraserPop, appearance: .darkAqua, size: CGSize(width: 210, height: 120), name: "popover_eraser_dark")
+
+        // 3. Full Floating Liquid Glass Workspace: Left Calc + Formula Peek (Dark & Light)
+        let (wsCache, wsCacheDir) = try makeTestCache()
+        defer { try? FileManager.default.removeItem(at: wsCacheDir) }
+        let wsSettings = AppSettings.makeForTesting()
+        wsSettings.isDarkMode = true
+        wsSettings.calculatorMode = .scientific
+        wsSettings.calculatorDockSide = .left
+        wsSettings.academyIslandWidth = 480
+        wsSettings.calculatorIslandWidth = 420
+        wsSettings.referenceIslandWidth = 420
+
+        let wc = WorkspaceWindowController(settings: wsSettings, cache: wsCache)
+        if let wsWin = wc.window, let contentView = wsWin.contentView {
+            defer { wsWin.close() }
+            wsWin.setFrame(NSRect(x: 0, y: 0, width: 1420, height: 860), display: false)
+            wc.boardVC.openFormulaPeek(animated: false)
+            wsWin.layoutIfNeeded()
+            contentView.layoutSubtreeIfNeeded()
+
+            NSApp.appearance = NSAppearance(named: .darkAqua)
+            wc.applyWholeWindowDarkMode(true, syncWebView: false)
+            contentView.layoutSubtreeIfNeeded()
+            if let rep = contentView.bitmapImageRepForCachingDisplay(in: contentView.bounds) {
+                contentView.cacheDisplay(in: contentView.bounds, to: rep)
+                try rep.representation(using: .png, properties: [:])?.write(to: outDir.appendingPathComponent("workspace_left_calc_dark.png"))
+            }
+
+            NSApp.appearance = NSAppearance(named: .aqua)
+            wc.applyWholeWindowDarkMode(false, syncWebView: false)
+            contentView.layoutSubtreeIfNeeded()
+            if let rep = contentView.bitmapImageRepForCachingDisplay(in: contentView.bounds) {
+                contentView.cacheDisplay(in: contentView.bounds, to: rep)
+                try rep.representation(using: .png, properties: [:])?.write(to: outDir.appendingPathComponent("workspace_left_calc_light.png"))
+            }
+
+            // 4. 3-Island Mode: Left MathAcademy + Right-Pinned Reference Tab + Bottom-Right Calculator!
+            NSApp.appearance = NSAppearance(named: .darkAqua)
+            wc.applyWholeWindowDarkMode(true, syncWebView: false)
+            wc.boardVC.collapseFormulaPeek(animated: false)
+            wc.setCalculatorDockSide(.right, animated: false)
+            wc.academyTabsVC.openNewTab(url: URL(string: "https://mathacademy.com/topics/331")!, select: true)
+            wc.pinTabToRight(wc.academyTabsVC.tabs[1])
+            wsWin.layoutIfNeeded()
+            contentView.layoutSubtreeIfNeeded()
+            if let rep = contentView.bitmapImageRepForCachingDisplay(in: contentView.bounds) {
+                contentView.cacheDisplay(in: contentView.bounds, to: rep)
+                try rep.representation(using: .png, properties: [:])?.write(to: outDir.appendingPathComponent("workspace_right_pinned_and_calc_dark.png"))
+            }
+
+            // 5. Narrow 820pt Formula Edit Mode (verifying zero Edit Banner overlap with Top-Left Nav Capsule!)
+            wc.unpinRightTabToLeft()
+            wc.boardVC.enterFormulaEditMode(animated: false)
+            wsWin.setFrame(NSRect(x: 0, y: 0, width: 820, height: 680), display: false)
+            wsWin.layoutIfNeeded()
+            contentView.layoutSubtreeIfNeeded()
+            if let rep = contentView.bitmapImageRepForCachingDisplay(in: contentView.bounds) {
+                contentView.cacheDisplay(in: contentView.bounds, to: rep)
+                try rep.representation(using: .png, properties: [:])?.write(to: outDir.appendingPathComponent("workspace_edit_narrow_820_dark.png"))
+            }
+            _ = wc.boardVC.finishFormulaEditAndCollapse(animated: false)
+        }
+    }
+
+    // MARK: - 10. Live WKWebView Narrow Reflow Engine Tests (Tasks, Progress Bar, Right Icons, /learn, /topics)
+
+    func testMathAcademyNarrowReflowAcrossTaskLearnAndTopicPages() async throws {
+        let darkJS = AcademyResources.readText("dark.js")
+        let darkCSS = AcademyResources.readText("dark.css")
+        XCTAssertFalse(darkJS.isEmpty)
+        XCTAssertFalse(darkCSS.isEmpty)
+
+        let outDir = testBaseDir.appendingPathComponent("academydesk-narrow-web", isDirectory: true)
+        try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+
+        func makeConfiguredWebView(width: CGFloat, height: CGFloat = 760) -> (NSWindow, WKWebView) {
+            let cfg = WKWebViewConfiguration()
+            cfg.websiteDataStore = .nonPersistent()
+            let ucc = cfg.userContentController
+            ucc.addUserScript(WKUserScript(source: "window.__adInitialDark = true;", injectionTime: .atDocumentStart, forMainFrameOnly: true))
+            ucc.addUserScript(WKUserScript(source: darkJS, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+            let cssData = try! JSONSerialization.data(withJSONObject: darkCSS, options: [.fragmentsAllowed])
+            let cssLit = String(data: cssData, encoding: .utf8)!
+            let cssInject = """
+            (() => {
+              const s = document.createElement('style');
+              s.id = 'ad-dark-css';
+              s.textContent = \(cssLit);
+              (document.head || document.documentElement).appendChild(s);
+            })();
+            """
+            ucc.addUserScript(WKUserScript(source: cssInject, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+
+            let wv = WKWebView(frame: NSRect(x: 0, y: 0, width: width, height: height), configuration: cfg)
+            let win = makeTestWindow(size: CGSize(width: width, height: height), borderless: true)
+            win.setFrameOrigin(NSPoint(x: -5000, y: -5000))
+            win.appearance = NSAppearance(named: .darkAqua)
+            win.contentView = wv
+            return (win, wv)
+        }
+
+        func loadAndReflow(_ wv: WKWebView, html: String, urlString: String) async throws {
+            _ = wv.loadHTMLString(html, baseURL: URL(string: urlString)!)
+            for _ in 0..<40 {
+                try await Task.sleep(nanoseconds: 50_000_000)
+                if !wv.isLoading {
+                    let ready = (try? await wv.evaluateJavaScript("document.readyState")) as? String
+                    if ready == "complete" { break }
+                }
+            }
+            _ = try? await wv.evaluateJavaScript("window.__adReflow && window.__adReflow();")
+            try await Task.sleep(nanoseconds: 80_000_000)
+        }
+
+        func snapshotWebView(_ wv: WKWebView, name: String) async throws {
+            let snapCfg = WKSnapshotConfiguration()
+            snapCfg.rect = wv.bounds
+            let img = try await wv.takeSnapshot(configuration: snapCfg)
+            guard let tiff = img.tiffRepresentation,
+                  let rep = NSBitmapImageRep(data: tiff),
+                  let png = rep.representation(using: .png, properties: [:]) else {
+                XCTFail("Failed WKWebView snapshot for \(name)")
+                return
+            }
+            try png.write(to: outDir.appendingPathComponent("\(name).png"))
+        }
+
+        // Scenario A: Interactive Task / Review Page (fixed 1000px header + 6 progress segments + absolute X + 760px question card + absolute ? + 80px freeResponseLine)
+        let taskHTML = """
+        <!doctype html>
+        <html>
+        <head><style>
+          body { margin: 0; background: #fff; color: #333; font-family: -apple-system, sans-serif; }
+          #topRibbon { position: fixed; top: 0; left: 0; width: 100%; height: 54px; background: #fff; border-bottom: 1px solid #ddd; z-index: 10; }
+          #topBar { position: relative; width: 1000px; height: 54px; margin: 0 auto; }
+          #progressRow { position: relative; width: 640px; margin: 16px auto 0; display: flex; align-items: center; gap: 14px; }
+          #prevBtn, #nextBtn { font-size: 18px; color: #666; cursor: pointer; }
+          #progressTrack { display: inline-block; width: 490px; white-space: nowrap; }
+          .seg { display: inline-block; width: 72px; height: 7px; border-radius: 4px; border: 1px solid #bbb; margin-right: 6px; vertical-align: middle; overflow: hidden; }
+          .seg .fill { width: 100%; height: 100%; background: #0577c7; }
+          #closeBtn { position: absolute; left: 955px; top: 15px; font-size: 20px; width: 24px; text-align: center; color: #555; }
+          #wrap { width: 1080px; margin: 0 auto; padding: 78px 20px 30px; }
+          #questionCard { position: relative; width: 760px; margin: 0 auto; padding: 28px 40px; border: 1px solid #dcdcdc; border-radius: 6px; background: #fff; }
+          #qTitle { font-size: 18px; font-weight: 700; color: #1e194e; margin-bottom: 16px; }
+          #helpIcon { position: absolute; left: 720px; top: 26px; width: 22px; height: 22px; text-align: center; font-weight: 700; color: #555; }
+          .choice { margin: 10px 0; font-size: 15px; }
+          .freeResponseLine { margin-top: 16px; margin-left: 80px; }
+          #submitBtn { margin-top: 20px; padding: 8px 18px; border-radius: 16px; border: none; background: #888; color: #fff; }
+        </style></head>
+        <body>
+          <div id="topRibbon">
+            <div id="topBar">
+              <div id="progressRow">
+                <span id="prevBtn">&lt;</span>
+                <div id="progressTrack">
+                  <div class="seg"><div class="fill"></div></div>
+                  <div class="seg"></div>
+                  <div class="seg"></div>
+                  <div class="seg"></div>
+                  <div class="seg"></div>
+                  <div class="seg"></div>
+                </div>
+                <span id="nextBtn">&gt;</span>
+              </div>
+              <div id="closeBtn">&times;</div>
+            </div>
+          </div>
+          <div id="wrap">
+            <div id="questionCard">
+              <div id="qTitle">Вопрос 1</div>
+              <div id="helpIcon">?</div>
+              <p>Вычислите интеграл функции с заменой переменной u = x³ − 10.</p>
+              <mjx-container display="true"><svg width="460" height="36"><text x="4" y="24">∫ x² (x³ − 10)⁸ dx = (1/27)(x³ − 10)⁹ + C</text></svg></mjx-container>
+              <div class="choice">(a) 1/9 (x³ − 10)⁹ + C</div>
+              <div class="choice">(b) 1/27 (x³ − 10)⁹ + C</div>
+              <div class="freeResponseLine"><input value="1/27" /></div>
+              <button id="submitBtn">Отправить</button>
+            </div>
+          </div>
+        </body>
+        </html>
+        """
+
+        let (winA, wvA) = makeConfiguredWebView(width: 300)
+        defer { winA.close() }
+        try await loadAndReflow(wvA, html: taskHTML, urlString: "https://mathacademy.com/tasks/99999")
+        try await snapshotWebView(wvA, name: "task_300")
+
+        let metrics300 = try await wvA.evaluateJavaScript("""
+        (() => {
+          const r = (id) => { const b = document.getElementById(id).getBoundingClientRect(); return {l: b.left, r: b.right, t: b.top, b: b.bottom, w: b.width}; };
+          const segs = Array.from(document.querySelectorAll('.seg')).map(s => { const b = s.getBoundingClientRect(); return {l: b.left, r: b.right, w: b.width}; });
+          return {
+            innerW: window.innerWidth,
+            scrollW: document.documentElement.scrollWidth,
+            narrow: document.documentElement.dataset.adNarrow || '',
+            page: document.documentElement.dataset.adPage || '',
+            prev: r('prevBtn'),
+            next: r('nextBtn'),
+            close: r('closeBtn'),
+            help: r('helpIcon'),
+            card: r('questionCard'),
+            submit: r('submitBtn'),
+            segs
+          };
+        })()
+        """) as! [String: Any]
+
+        let innerW = (metrics300["innerW"] as! NSNumber).doubleValue
+        let scrollW = (metrics300["scrollW"] as! NSNumber).doubleValue
+        let nextRect = metrics300["next"] as! [String: NSNumber]
+        let closeRect = metrics300["close"] as! [String: NSNumber]
+        let helpRect = metrics300["help"] as! [String: NSNumber]
+        let cardRect = metrics300["card"] as! [String: NSNumber]
+        let segs300 = metrics300["segs"] as! [[String: NSNumber]]
+
+        XCTAssertLessThanOrEqual(scrollW, innerW + 1.0, "Zero horizontal page scroll at 300px! scrollW=\(scrollW) innerW=\(innerW)")
+        XCTAssertEqual(metrics300["page"] as? String, "task")
+        XCTAssertEqual(segs300.count, 6)
+        for seg in segs300 {
+            XCTAssertGreaterThanOrEqual(seg["w"]!.doubleValue, 6.0, "Every progress segment must remain visible")
+            XCTAssertLessThanOrEqual(seg["r"]!.doubleValue, innerW, "Progress segment must stay inside viewport")
+        }
+        XCTAssertLessThanOrEqual(closeRect["r"]!.doubleValue, innerW, "Close X button must stay inside 300px viewport")
+        XCTAssertLessThanOrEqual(nextRect["r"]!.doubleValue, closeRect["l"]!.doubleValue + 1.0, "Progress '>' arrow must NOT collide with external X button!")
+        XCTAssertLessThanOrEqual(helpRect["r"]!.doubleValue, cardRect["r"]!.doubleValue + 1.0, "Help '?' icon must stay inside card")
+        XCTAssertLessThanOrEqual(helpRect["r"]!.doubleValue, innerW, "Help '?' icon must stay inside 300px viewport")
+        XCTAssertGreaterThanOrEqual(cardRect["w"]!.doubleValue, innerW - 28.0, "Question card must stretch to fill narrow column instead of shrinking to min-content! cardW=\(cardRect["w"]!.doubleValue) innerW=\(innerW)")
+
+        // Resize to 420px and verify clean snapshot & zero scroll
+        winA.setFrame(NSRect(x: 0, y: 0, width: 420, height: 760), display: true)
+        wvA.frame = NSRect(x: 0, y: 0, width: 420, height: 760)
+        _ = try? await wvA.evaluateJavaScript("window.__adReflow && window.__adReflow();")
+        try await Task.sleep(nanoseconds: 80_000_000)
+        try await snapshotWebView(wvA, name: "task_420")
+
+        // Resize wide (1220px): all narrow markers must cleanly clear!
+        winA.setFrame(NSRect(x: 0, y: 0, width: 1220, height: 760), display: true)
+        wvA.frame = NSRect(x: 0, y: 0, width: 1220, height: 760)
+        _ = try? await wvA.evaluateJavaScript("window.__adReflow && window.__adReflow();")
+        try await Task.sleep(nanoseconds: 80_000_000)
+        let wideMarkedCount = (try await wvA.evaluateJavaScript("document.querySelectorAll('[data-ad-fit],[data-ad-progress-seg],[data-ad-pin-right]').length") as! NSNumber).intValue
+        XCTAssertEqual(wideMarkedCount, 0, "Wide viewport (>1120px) must restore native layout with zero narrow markers")
+
+        // Scenario B: Table-based 10-segment progress bar + table-based question card (td width=700) at 320px!
+        let tableTaskHTML = """
+        <!doctype html>
+        <html>
+        <head><style>
+          body { margin: 0; background: #fff; color: #333; font-family: -apple-system, sans-serif; }
+          #hdr { width: 960px; margin: 12px auto; }
+          .tseg { display: inline-block; width: 68px; height: 8px; border: 1px solid #aaa; border-radius: 4px; margin-right: 4px; }
+          .tseg.done { background: #0577c7; border-color: #0577c7; }
+          #qTbl { width: 760px; margin: 24px auto; border: 1px solid #ddd; padding: 14px; }
+        </style></head>
+        <body>
+          <table id="hdr"><tr>
+            <td id="tPrev">&lt;</td>
+            <td><div id="tTrack">
+              <div class="tseg done"></div><div class="tseg done"></div><div class="tseg"></div><div class="tseg"></div><div class="tseg"></div>
+              <div class="tseg"></div><div class="tseg"></div><div class="tseg"></div><div class="tseg"></div><div class="tseg"></div>
+            </div></td>
+            <td id="tNext">&gt;</td>
+            <td id="tClose">&times;</td>
+          </tr></table>
+          <table id="qTbl"><tr>
+            <td style="width:700px;">Вопрос 2: найдите производную сложной функции.</td>
+            <td id="tHelp" style="width:24px;text-align:right;">?</td>
+          </tr></table>
+        </body>
+        </html>
+        """
+        let (winB, wvB) = makeConfiguredWebView(width: 320)
+        defer { winB.close() }
+        try await loadAndReflow(wvB, html: tableTaskHTML, urlString: "https://mathacademy.com/reviews/777")
+        try await snapshotWebView(wvB, name: "task_table_320")
+
+        let metricsB = try await wvB.evaluateJavaScript("""
+        (() => {
+          const r = (id) => { const b = document.getElementById(id).getBoundingClientRect(); return {l: b.left, r: b.right, w: b.width}; };
+          return {
+            innerW: window.innerWidth,
+            scrollW: document.documentElement.scrollWidth,
+            tClose: r('tClose'),
+            tHelp: r('tHelp')
+          };
+        })()
+        """) as! [String: Any]
+        XCTAssertLessThanOrEqual((metricsB["scrollW"] as! NSNumber).doubleValue, (metricsB["innerW"] as! NSNumber).doubleValue + 1.0, "Table-based 10-segment task page must have zero horizontal scroll at 320px!")
+        XCTAssertLessThanOrEqual(((metricsB["tClose"] as! [String: NSNumber])["r"]!).doubleValue, 321.0)
+        XCTAssertLessThanOrEqual(((metricsB["tHelp"] as! [String: NSNumber])["r"]!).doubleValue, 321.0)
+    }
+
+    // MARK: - 11. Opt-In Showcase Screenshot Generator (ACADEMYDESK_EXPORT_DOCS_SCREENSHOTS=1)
+
+    func testExportShowcaseScreenshotsWhenRequested() async throws {
+        guard let outPath = ProcessInfo.processInfo.environment["ACADEMYDESK_EXPORT_DOCS_SCREENSHOTS"],
+              !outPath.isEmpty else {
+            return
+        }
+        let outDir = URL(fileURLWithPath: outPath, isDirectory: true)
+        try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+
+        let (wsCache, wsCacheDir) = try makeTestCache()
+        defer { try? FileManager.default.removeItem(at: wsCacheDir) }
+
+        let wsSettings = AppSettings.makeForTesting()
+        wsSettings.isDarkMode = true
+        wsSettings.calculatorMode = .scientific
+        wsSettings.calculatorDockSide = .left
+        wsSettings.academyIslandWidth = 450
+        wsSettings.calculatorIslandWidth = 430
+        wsSettings.referenceIslandWidth = 410
+        wsSettings.scientificCalcHeight = 304
+
+        let wc = WorkspaceWindowController(settings: wsSettings, cache: wsCache)
+        guard let wsWin = wc.window, let contentView = wsWin.contentView else {
+            XCTFail("Missing workspace window")
+            return
+        }
+        defer { wsWin.close() }
+        wsWin.setFrame(NSRect(x: -5000, y: -5000, width: 1440, height: 880), display: true)
+
+        // Load clean, realistic showcase HTML into Left MathAcademy tab (zero personal data!)
+        let lessonHTML = """
+        <!doctype html>
+        <html>
+        <head><style>
+          * { box-sizing: border-box; }
+          body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; background: #1a1a1c; color: #e5e5ea; padding: 14px 16px 24px; }
+          body.light { background: #fbfbfd; color: #1d1d1f; }
+          .bar { display: flex; align-items: center; gap: 10px; padding-bottom: 14px; border-bottom: 1px solid rgba(128,128,128,0.22); margin-bottom: 16px; }
+          .arrow { color: #8e8e93; font-size: 16px; font-weight: 500; }
+          .track { display: flex; flex: 1; gap: 5px; }
+          .seg { flex: 1; height: 6px; border-radius: 99px; background: rgba(142,142,147,0.24); overflow: hidden; }
+          .seg.on { background: #2e89ff; }
+          .card { border: 1px solid rgba(142,142,147,0.22); border-radius: 10px; padding: 18px 18px 20px; background: rgba(255,255,255,0.02); }
+          body.light .card { background: #ffffff; }
+          .hdr { display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; }
+          .qtitle { font-size: 17px; font-weight: 700; color: #7db4ff; }
+          body.light .qtitle { color: #1b4f9c; }
+          .help { color: #8e8e93; font-weight: 700; font-size: 15px; }
+          .prompt { font-size: 15px; line-height: 1.5; margin: 0 0 18px; }
+          .math { font-family: "Times New Roman", Georgia, serif; font-size: 19px; letter-spacing: 0.2px; }
+          .opt { display: flex; align-items: center; gap: 12px; margin: 11px 0; font-size: 15px; }
+          .badge { width: 24px; height: 24px; border-radius: 50%; border: 1px solid rgba(142,142,147,0.35); display: inline-flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 600; color: #aeaeb2; flex-shrink: 0; }
+          .opt.sel .badge { background: #2e89ff; border-color: #2e89ff; color: #fff; }
+          .btn { margin-top: 20px; display: inline-block; padding: 8px 20px; border-radius: 18px; background: #2e89ff; color: #fff; font-size: 13px; font-weight: 600; }
+        </style></head>
+        <body>
+          <div class="bar">
+            <span class="arrow">&lsaquo;</span>
+            <div class="track">
+              <div class="seg on"></div><div class="seg on"></div><div class="seg"></div><div class="seg"></div><div class="seg"></div><div class="seg"></div>
+            </div>
+            <span class="arrow">&rsaquo;</span>
+            <span class="arrow">&times;</span>
+          </div>
+          <div class="card">
+            <div class="hdr"><span class="qtitle">Question 2</span><span class="help">?</span></div>
+            <p class="prompt">Evaluate &nbsp;<span class="math">&int; x&sup2;(x&sup3; &minus; 10)<sup>8</sup> dx</span>.</p>
+            <div class="opt"><span class="badge">a</span><span class="math"><sup>1</sup>&frasl;<sub>9</sub> (x&sup3; &minus; 10)<sup>9</sup> + C</span></div>
+            <div class="opt"><span class="badge">b</span><span class="math"><sup>1</sup>&frasl;<sub>9</sub> (x&sup3; &minus; 10)<sup>6</sup> + C</span></div>
+            <div class="opt sel"><span class="badge">c</span><span class="math"><sup>1</sup>&frasl;<sub>27</sub> (x&sup3; &minus; 10)<sup>9</sup> + C</span></div>
+            <div class="opt"><span class="badge">d</span><span class="math"><sup>1</sup>&frasl;<sub>10</sub> (x&sup3; &minus; 10)<sup>7</sup> + C</span></div>
+            <div class="opt"><span class="badge">e</span><span class="math"><sup>1</sup>&frasl;<sub>3</sub> (x&sup3; &minus; 10)<sup>8</sup> + C</span></div>
+            <div class="btn">Submit</div>
+          </div>
+        </body>
+        </html>
+        """
+
+        let referenceHTML = """
+        <!doctype html>
+        <html>
+        <head><style>
+          * { box-sizing: border-box; }
+          body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; background: #1a1a1c; color: #e5e5ea; padding: 14px 16px 24px; }
+          .tag { font-size: 11px; text-transform: uppercase; letter-spacing: 0.7px; color: #7db4ff; font-weight: 700; margin-bottom: 6px; }
+          h2 { margin: 0 0 12px; font-size: 18px; font-weight: 700; }
+          .box { border: 1px solid rgba(125,180,255,0.28); background: rgba(46,137,255,0.09); border-radius: 10px; padding: 12px 14px; margin: 12px 0 16px; }
+          .math { font-family: "Times New Roman", Georgia, serif; font-size: 17px; }
+          p { font-size: 13.5px; line-height: 1.55; color: #c7c7cc; margin: 8px 0; }
+          .step { border-left: 2px solid #2e89ff; padding-left: 10px; margin: 12px 0; }
+          .step strong { color: #f2f2f7; }
+        </style></head>
+        <body>
+          <div class="tag">Topic Reference</div>
+          <h2>Integration by Substitution</h2>
+          <p>When an integrand contains a composite function <span class="math">f(g(x))</span> multiplied by <span class="math">g'(x)</span>, let <span class="math">u = g(x)</span>:</p>
+          <div class="box"><span class="math">&int; f(g(x)) &middot; g'(x) dx = &int; f(u) du</span></div>
+          <div class="step">
+            <p><strong>1. Choose u:</strong> Pick the inner expression whose derivative appears as a factor.</p>
+            <p><strong>2. Differentiate:</strong> Write <span class="math">du = g'(x) dx</span> and isolate <span class="math">dx</span>.</p>
+            <p><strong>3. Substitute back:</strong> After integrating in <span class="math">u</span>, replace <span class="math">u</span> with <span class="math">g(x)</span>.</p>
+          </div>
+        </body>
+        </html>
+        """
+
+        // Load clean showcase content into left WebView
+        if let leftTab = wc.academyTabsVC.activeTab {
+            leftTab.webView.loadHTMLString(lessonHTML, baseURL: nil)
+            try await Task.sleep(nanoseconds: 250_000_000)
+            leftTab.revealWebView()
+        }
+
+        // Draw expressive, clean vector strokes on main lesson canvas & Formula Peek
+        func drawPoly(on cv: InfiniteCanvasView, color: InkColorID, width: Double, pts: [(Double, Double)]) {
+            let oldColor = cv.inkColor
+            let oldWidth = cv.penWidth
+            cv.inkColor = color
+            cv.penWidth = width
+            let mapped = pts.map { NSPoint(x: $0.0, y: $0.1) }
+            drawCurve(on: cv, in: wsWin, points: mapped, t: 1.0)
+            cv.inkColor = oldColor
+            cv.penWidth = oldWidth
+        }
+
+        // Clean flowing calculus sketch curves in center canvas (x: 520..920)
+        var wavePts: [(Double, Double)] = []
+        for i in 0...25 {
+            let t = Double(i) / 25.0
+            wavePts.append((540.0 + t * 340.0, 420.0 + sin(t * Double.pi * 2.2) * 58.0))
+        }
+        drawPoly(on: wc.boardVC.lessonCanvasView, color: .blue, width: 2.6, pts: wavePts)
+
+        var parabolaPts: [(Double, Double)] = []
+        for i in 0...32 {
+            let u = -1.0 + 2.0 * (Double(i) / 32.0)
+            parabolaPts.append((710.0 + u * 130.0, 275.0 + (1.0 - u * u) * 76.0))
+        }
+        drawPoly(on: wc.boardVC.lessonCanvasView, color: .amber, width: 2.4, pts: parabolaPts)
+
+        // Axes & annotation arcs
+        drawPoly(on: wc.boardVC.lessonCanvasView, color: .primary, width: 2.0, pts: [(535, 360), (620, 360), (740, 360), (885, 360)])
+        drawPoly(on: wc.boardVC.lessonCanvasView, color: .primary, width: 2.0, pts: [(710, 230), (710, 340), (710, 495)])
+        var spiralPts: [(Double, Double)] = []
+        for i in 0...34 {
+            let t = Double(i) / 34.0
+            let th = t * 3.1 * Double.pi
+            let r = 16.0 + t * 42.0
+            spiralPts.append((625.0 + cos(th) * r, 585.0 + sin(th) * r))
+        }
+        drawPoly(on: wc.boardVC.lessonCanvasView, color: .green, width: 2.2, pts: spiralPts)
+
+        // Populate Formula Peek sheet with clean curves
+        wc.boardVC.enterFormulaEditMode(animated: false)
+        wsWin.layoutIfNeeded()
+        var peekCurve1: [(Double, Double)] = []
+        var peekCurve2: [(Double, Double)] = []
+        for i in 0...20 {
+            let t = Double(i) / 20.0
+            peekCurve1.append((540.0 + t * 240.0, 420.0 + sin(t * Double.pi * 2.0) * 30.0))
+            peekCurve2.append((540.0 + t * 240.0, 350.0 + cos(t * Double.pi * 2.5) * 24.0))
+        }
+        drawPoly(on: wc.boardVC.formulasCanvasView, color: .amber, width: 2.4, pts: peekCurve1)
+        drawPoly(on: wc.boardVC.formulasCanvasView, color: .blue, width: 2.2, pts: peekCurve2)
+        _ = wc.boardVC.finishFormulaEditAndCollapse(animated: false)
+
+        // 1. Hero Dark Screenshot (MathAcademy Left + Calculator Bottom-Left + Canvas + Formula Peek!)
+        NSApp.appearance = NSAppearance(named: .darkAqua)
+        wc.applyWholeWindowDarkMode(true, syncWebView: false)
+        wc.boardVC.openFormulaPeek(animated: false)
+        wsWin.layoutIfNeeded()
+        contentView.layoutSubtreeIfNeeded()
+        try await Task.sleep(nanoseconds: 150_000_000)
+        if let rep = contentView.bitmapImageRepForCachingDisplay(in: contentView.bounds) {
+            contentView.cacheDisplay(in: contentView.bounds, to: rep)
+            try rep.representation(using: .png, properties: [:])?.write(to: outDir.appendingPathComponent("hero-dark.png"))
+        }
+
+        // 2. Three-Island Mode Dark Screenshot (Left MathAcademy + Right-Pinned Reference Tab + Bottom-Right Calculator!)
+        wc.boardVC.collapseFormulaPeek(animated: false)
+        wc.setCalculatorDockSide(.right, animated: false)
+        wc.academyTabsVC.openNewTab(url: nil, select: true)
+        if let refTab = wc.academyTabsVC.tabs.last {
+            refTab.webView.loadHTMLString(referenceHTML, baseURL: nil)
+            try await Task.sleep(nanoseconds: 250_000_000)
+            refTab.revealWebView()
+            wc.pinTabToRight(refTab)
+        }
+        wsWin.layoutIfNeeded()
+        contentView.layoutSubtreeIfNeeded()
+        try await Task.sleep(nanoseconds: 150_000_000)
+        if let rep = contentView.bitmapImageRepForCachingDisplay(in: contentView.bounds) {
+            contentView.cacheDisplay(in: contentView.bounds, to: rep)
+            try rep.representation(using: .png, properties: [:])?.write(to: outDir.appendingPathComponent("three-islands-dark.png"))
+        }
+
+        // 3. Four-Island Split Mode (Left MathAcademy + Calculator; Right Reference Tab TOP + AI ChatGPT/Gemini BOTTOM!)
+        wc.setCalculatorDockSide(.left, animated: false)
+        wc.setAIAssistantOpen(true, provider: .chatgpt, animated: false)
+        let aiMockHTML = """
+        <!doctype html>
+        <html>
+        <head><style>
+          * { box-sizing: border-box; }
+          body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: #1a1a1c; color: #ececf1; padding: 14px 16px; display: flex; flex-direction: column; gap: 12px; }
+          .user { align-self: flex-end; background: #2c2c30; padding: 9px 13px; border-radius: 14px; font-size: 13px; max-width: 88%; }
+          .bot { font-size: 13px; line-height: 1.5; color: #d1d1d6; }
+          .code { background: rgba(46,137,255,0.10); border: 1px solid rgba(125,180,255,0.24); border-radius: 9px; padding: 8px 12px; font-family: "Times New Roman", serif; font-size: 15px; margin: 8px 0; color: #e5e5ea; }
+          .input { margin-top: 6px; border: 1px solid rgba(255,255,255,0.14); border-radius: 14px; padding: 8px 12px; color: #8e8e93; font-size: 12.5px; }
+        </style></head>
+        <body>
+          <div class="user">Why is the coefficient 1/27 instead of 1/9 here?</div>
+          <div class="bot">
+            With <strong>u = x&sup3; &minus; 10</strong>, differentiating gives <strong>du = 3x&sup2; dx</strong>, so <strong>x&sup2; dx = (1/3) du</strong>:
+            <div class="code">&int; u<sup>8</sup> &middot; (1/3) du = (1/3) &middot; (u<sup>9</sup> / 9) + C = 1/27 (x&sup3; &minus; 10)<sup>9</sup> + C</div>
+            The extra factor of 1/3 comes from du = 3x&sup2; dx.
+          </div>
+          <div class="input">Ask ChatGPT anything about this lesson…</div>
+        </body>
+        </html>
+        """
+        if let aiWV = wc.aiAssistantVC.activeWebView {
+            aiWV.loadHTMLString(aiMockHTML, baseURL: nil)
+            try await Task.sleep(nanoseconds: 250_000_000)
+        }
+        wsWin.layoutIfNeeded()
+        contentView.layoutSubtreeIfNeeded()
+        try await Task.sleep(nanoseconds: 150_000_000)
+        if let rep = contentView.bitmapImageRepForCachingDisplay(in: contentView.bounds) {
+            contentView.cacheDisplay(in: contentView.bounds, to: rep)
+            try rep.representation(using: .png, properties: [:])?.write(to: outDir.appendingPathComponent("ai-split-dark.png"))
+        }
+
+        // 4. Light Mode Showcase Screenshot (with properly synced light tab chrome!)
+        wc.setAIAssistantOpen(false, animated: false)
+        wc.unpinRightTabToLeft(animated: false)
+        wc.setCalculatorDockSide(.left, animated: false)
+        wc.boardVC.openFormulaPeek(animated: false)
+        wsSettings.isDarkMode = false
+        if let leftTab = wc.academyTabsVC.tabs.first {
+            _ = try? await leftTab.webView.evaluateJavaScript("document.body.classList.add('light');")
+        }
+        NSApp.appearance = NSAppearance(named: .aqua)
+        wc.applyWholeWindowDarkMode(false, syncWebView: false)
+        wsWin.layoutIfNeeded()
+        contentView.layoutSubtreeIfNeeded()
+        try await Task.sleep(nanoseconds: 150_000_000)
+        if let rep = contentView.bitmapImageRepForCachingDisplay(in: contentView.bounds) {
+            contentView.cacheDisplay(in: contentView.bounds, to: rep)
+            try rep.representation(using: .png, properties: [:])?.write(to: outDir.appendingPathComponent("hero-light.png"))
+        }
+    }
+}
