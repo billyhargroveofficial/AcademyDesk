@@ -104,10 +104,19 @@ public struct InkStroke: Codable, Equatable, Identifiable, Sendable {
     public var id: UUID
     public var originX: Double
     public var originY: Double
-    public var knots: [InkKnot]
+    public var knots: [InkKnot] {
+        didSet { cachedLocalBounds = Self.computeLocalBounds(knots: knots) }
+    }
     public var kind: BrushKind
     public var color: InkColorID
     public var baseWidth: Double
+
+    /// Cached local bounding box relative to `(originX, originY)` — avoids O(knots) loops on every draw/cull/erase!
+    private var cachedLocalBounds: CGRect
+
+    private enum CodingKeys: String, CodingKey {
+        case id, originX, originY, knots, kind, color, baseWidth
+    }
 
     public init(
         id: UUID = UUID(),
@@ -124,17 +133,34 @@ public struct InkStroke: Codable, Equatable, Identifiable, Sendable {
         self.kind = kind
         self.color = color
         self.baseWidth = baseWidth
+        self.cachedLocalBounds = Self.computeLocalBounds(knots: knots)
     }
 
-    public var origin: SIMD2<Double> {
-        get { SIMD2<Double>(originX, originY) }
-        set { originX = newValue.x; originY = newValue.y }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(UUID.self, forKey: .id)
+        self.originX = try c.decode(Double.self, forKey: .originX)
+        self.originY = try c.decode(Double.self, forKey: .originY)
+        let decodedKnots = try c.decode([InkKnot].self, forKey: .knots)
+        self.knots = decodedKnots
+        self.kind = try c.decode(BrushKind.self, forKey: .kind)
+        self.color = try c.decode(InkColorID.self, forKey: .color)
+        self.baseWidth = try c.decode(Double.self, forKey: .baseWidth)
+        self.cachedLocalBounds = Self.computeLocalBounds(knots: decodedKnots)
     }
 
-    public var worldBounds: CGRect {
-        guard let first = knots.first else {
-            return CGRect(x: originX, y: originY, width: 0, height: 0)
-        }
+    public static func == (lhs: InkStroke, rhs: InkStroke) -> Bool {
+        lhs.id == rhs.id &&
+        lhs.originX == rhs.originX &&
+        lhs.originY == rhs.originY &&
+        lhs.knots == rhs.knots &&
+        lhs.kind == rhs.kind &&
+        lhs.color == rhs.color &&
+        lhs.baseWidth == rhs.baseWidth
+    }
+
+    private static func computeLocalBounds(knots: [InkKnot]) -> CGRect {
+        guard let first = knots.first else { return .zero }
         var minX = first.x - first.radius
         var maxX = first.x + first.radius
         var minY = first.y - first.radius
@@ -146,11 +172,36 @@ public struct InkStroke: Codable, Equatable, Identifiable, Sendable {
             maxY = max(maxY, k.y + k.radius)
         }
         return CGRect(
-            x: originX + minX,
-            y: originY + minY,
+            x: minX,
+            y: minY,
             width: max(0.5, maxX - minX),
             height: max(0.5, maxY - minY)
         )
+    }
+
+    public var origin: SIMD2<Double> {
+        get { SIMD2<Double>(originX, originY) }
+        set { originX = newValue.x; originY = newValue.y }
+    }
+
+    /// O(1) cached world-space bounding rect!
+    public var worldBounds: CGRect {
+        CGRect(
+            x: originX + cachedLocalBounds.origin.x,
+            y: originY + cachedLocalBounds.origin.y,
+            width: cachedLocalBounds.size.width,
+            height: cachedLocalBounds.size.height
+        )
+    }
+
+    /// True when all knots share essentially the same radius (100% of mouse strokes, highlighters, and flat-pressure stylus strokes).
+    public var hasUniformRadius: Bool {
+        guard let first = knots.first else { return true }
+        let r0 = first.radius
+        for k in knots where abs(k.radius - r0) > 0.04 {
+            return false
+        }
+        return true
     }
 
     public mutating func translateBy(dx: Double, dy: Double) {
@@ -258,10 +309,14 @@ public final class InkStrokeBuilder {
     private var originWorld: SIMD2<Double> = .zero
     private var rawPoints: [RawPoint] = []
     private var maxDisplacementScreen: Double = 0
-    private var seenPressures: [Double] = []
+    private var minSeenPressure: Double = 1.0
+    private var maxSeenPressure: Double = 0.0
+    private var lastSeenValidPressure: Double?
+    private var hasSeenValidPressure: Bool = false
     private var reliablePressure: Bool = false
     private var cachedStroke: InkStroke?
     private var isDirty: Bool = true
+    public private(set) var version: UInt64 = 0
 
     public init(
         camera: CanvasCamera,
@@ -304,8 +359,14 @@ public final class InkStrokeBuilder {
         )
         rawPoints = [RawPoint(pt: sample.screenPoint, pressure: sample.pressure, arcLen: 0)]
         maxDisplacementScreen = 0
+        minSeenPressure = 1.0
+        maxSeenPressure = 0.0
+        lastSeenValidPressure = nil
+        hasSeenValidPressure = false
+        reliablePressure = false
         updatePressureReliability(sample)
         isDirty = true
+        version &+= 1
     }
 
     public func append(_ sample: LiveStrokeSample) {
@@ -326,6 +387,7 @@ public final class InkStrokeBuilder {
             arcLen: last.arcLen + step
         ))
         isDirty = true
+        version &+= 1
     }
 
     public func previewStroke() -> InkStroke {
@@ -342,7 +404,7 @@ public final class InkStrokeBuilder {
     public func finish(_ sample: LiveStrokeSample?) -> InkStroke {
         if let sample, let last = rawPoints.last {
             if simd_distance(sample.screenPoint, last.pt) >= 0.2 {
-                let safePressure = seenPressures.last ?? last.pressure
+                let safePressure = lastSeenValidPressure ?? last.pressure
                 append(LiveStrokeSample(
                     screenPoint: sample.screenPoint,
                     timestamp: sample.timestamp,
@@ -649,9 +711,19 @@ public final class InkStrokeBuilder {
     private func updatePressureReliability(_ sample: LiveStrokeSample) {
         guard sample.isTablet else { return }
         if sample.pressure > 0.02 && sample.pressure < 0.98 {
-            seenPressures.append(sample.pressure)
-            if !reliablePressure, let minP = seenPressures.min(), let maxP = seenPressures.max(), (maxP - minP) >= 0.025 {
-                reliablePressure = true
+            lastSeenValidPressure = sample.pressure
+            if !reliablePressure {
+                if !hasSeenValidPressure {
+                    hasSeenValidPressure = true
+                    minSeenPressure = sample.pressure
+                    maxSeenPressure = sample.pressure
+                } else {
+                    if sample.pressure < minSeenPressure { minSeenPressure = sample.pressure }
+                    if sample.pressure > maxSeenPressure { maxSeenPressure = sample.pressure }
+                    if (maxSeenPressure - minSeenPressure) >= 0.025 {
+                        reliablePressure = true
+                    }
+                }
             }
         }
     }
@@ -746,61 +818,232 @@ public enum InkPathGeometry {
         return result
     }
 
-    /// Exact circle-envelope + external-tangent-quad stroke contour (filled once with `.winding`).
-    /// Completely eliminates normal-flip spikes, 180-degree pinch artifacts, and overlapping highlighter seams!
-    public static func buildRibbonPath(of stroke: InkStroke, worldStep: Double = 0.65) -> CGPath {
-        let pts = sampleCenterline(of: stroke, worldStep: worldStep)
+    /// Fast CoreGraphics / CoreAnimation stroke representation eliminating O(N²) overlapping-disk AA bottlenecks:
+    /// - Uniform-width strokes (all mouse strokes, highlighters, flat-pressure stylus): clean smooth cubic centerline
+    ///   stroked with `.round` cap & join (zero self-overlapping subpaths, ~50–500× faster rasterization!).
+    /// - Variable-width pressure strokes: clean single-contour closed polygon outline (no overlapping disks!).
+    public struct StrokeRenderGeometry: @unchecked Sendable {
+        public let path: CGPath
+        public let isStrokedCenterline: Bool
+        public let lineWidth: CGFloat
+
+        public init(path: CGPath, isStrokedCenterline: Bool, lineWidth: CGFloat) {
+            self.path = path
+            self.isStrokedCenterline = isStrokedCenterline
+            self.lineWidth = lineWidth
+        }
+    }
+
+    /// Builds the optimal hardware/CoreGraphics render geometry for `stroke`.
+    public static func buildRenderGeometry(of stroke: InkStroke) -> StrokeRenderGeometry {
+        guard let first = stroke.knots.first else {
+            return StrokeRenderGeometry(path: CGMutablePath(), isStrokedCenterline: false, lineWidth: 0)
+        }
+        if stroke.knots.count == 1 {
+            let cx = stroke.originX + first.x
+            let cy = stroke.originY + first.y
+            let r = max(0.35, first.radius)
+            let p = CGMutablePath()
+            p.addEllipse(in: CGRect(x: cx - r, y: cy - r, width: r * 2, height: r * 2))
+            return StrokeRenderGeometry(path: p, isStrokedCenterline: false, lineWidth: 0)
+        }
+        if stroke.hasUniformRadius {
+            let path = buildCenterlinePath(of: stroke)
+            let lw = CGFloat(max(0.7, first.radius * 2.0))
+            return StrokeRenderGeometry(path: path, isStrokedCenterline: true, lineWidth: lw)
+        }
+        let path = buildCleanVariableRibbonPath(of: stroke, worldStep: 1.8)
+        return StrokeRenderGeometry(path: path, isStrokedCenterline: false, lineWidth: 0)
+    }
+
+    /// Smooth centerline `CGPath` using exact centripetal Catmull-Rom cubic Bezier segments (~10–25 curves per stroke!).
+    public static func buildCenterlinePath(of stroke: InkStroke) -> CGPath {
+        let knots = stroke.knots
         let path = CGMutablePath()
-        guard let first = pts.first else { return path }
+        guard let first = knots.first else { return path }
+        let ox = stroke.originX
+        let oy = stroke.originY
+        if knots.count == 1 {
+            let cx = ox + first.x
+            let cy = oy + first.y
+            path.move(to: CGPoint(x: cx, y: cy))
+            path.addLine(to: CGPoint(x: cx + 0.01, y: cy))
+            return path
+        }
 
-        // Add circular disk at first point
-        path.addEllipse(in: CGRect(
-            x: first.x - first.radius,
-            y: first.y - first.radius,
-            width: first.radius * 2,
-            height: first.radius * 2
-        ))
-
-        guard pts.count > 1 else { return path }
-
-        var prev = first
-        for cur in pts.dropFirst() {
-            let a = SIMD2<Double>(prev.x, prev.y)
-            let b = SIMD2<Double>(cur.x, cur.y)
-            let ra = prev.radius
-            let rb = cur.radius
-            let d = simd_distance(a, b)
-            if d < 0.05 { continue }
-
-            // Add disk at current point (consistent CW orientation)
-            path.addEllipse(in: CGRect(
-                x: cur.x - rb,
-                y: cur.y - rb,
-                width: rb * 2,
-                height: rb * 2
-            ))
-
-            // Connect with exact external tangent quad when neither circle contains the other
-            if d > max(1e-9, abs(rb - ra)) {
-                let u = (b - a) / d
-                let v = SIMD2<Double>(-u.y, u.x)
-                let k = (rb - ra) / d
-                let w = sqrt(max(0.0, 1.0 - k * k))
-                let n1 = -k * u + w * v
-                let n2 = -k * u - w * v
-                let q0 = a + ra * n1
-                let q1 = a + ra * n2
-                let q2 = b + rb * n2
-                let q3 = b + rb * n1
-                path.move(to: CGPoint(x: q0.x, y: q0.y))
-                path.addLine(to: CGPoint(x: q1.x, y: q1.y))
-                path.addLine(to: CGPoint(x: q2.x, y: q2.y))
-                path.addLine(to: CGPoint(x: q3.x, y: q3.y))
-                path.closeSubpath()
+        var runs: [[InkKnot]] = []
+        var current: [InkKnot] = [knots[0]]
+        for i in 1..<knots.count {
+            current.append(knots[i])
+            if knots[i].corner && i < knots.count - 1 {
+                runs.append(current)
+                current = [knots[i]]
             }
-            prev = cur
+        }
+        if current.count >= 2 || runs.isEmpty {
+            runs.append(current)
+        }
+
+        path.move(to: CGPoint(x: ox + first.x, y: oy + first.y))
+
+        for run in runs {
+            if run.count == 1 { continue }
+            if run.count == 2 {
+                let b = run[1]
+                path.addLine(to: CGPoint(x: ox + b.x, y: oy + b.y))
+                continue
+            }
+            for i in 0..<(run.count - 1) {
+                let p0 = run[max(0, i - 1)].simd
+                let p1 = run[i].simd
+                let p2 = run[i + 1].simd
+                let p3 = run[min(run.count - 1, i + 2)].simd
+
+                let d01 = max(1e-4, simd_distance(p0, p1))
+                let d12 = max(1e-4, simd_distance(p1, p2))
+                let d23 = max(1e-4, simd_distance(p2, p3))
+
+                let t01 = sqrt(d01)
+                let t12 = sqrt(d12)
+                let t23 = sqrt(d23)
+
+                let m1: SIMD2<Double>
+                if i == 0 {
+                    m1 = (p2 - p1)
+                } else {
+                    m1 = ((p1 - p0) / t01 - (p2 - p0) / (t01 + t12) + (p2 - p1) / t12) * t12
+                }
+                let m2: SIMD2<Double>
+                if i == run.count - 2 {
+                    m2 = (p2 - p1)
+                } else {
+                    m2 = ((p2 - p1) / t12 - (p3 - p1) / (t12 + t23) + (p3 - p2) / t23) * t12
+                }
+
+                let c1 = p1 + m1 / 3.0
+                let c2 = p2 - m2 / 3.0
+
+                path.addCurve(
+                    to: CGPoint(x: ox + p2.x, y: oy + p2.y),
+                    control1: CGPoint(x: ox + c1.x, y: oy + c1.y),
+                    control2: CGPoint(x: ox + c2.x, y: oy + c2.y)
+                )
+            }
         }
         return path
+    }
+
+    /// Clean single-contour closed polygon outline for variable-width pressure strokes.
+    /// Eliminates O(N²) overlapping-disk `aa_intersection_event` blowup in CoreGraphics while keeping
+    /// smooth pressure tapering and rounded endcaps.
+    public static func buildCleanVariableRibbonPath(of stroke: InkStroke, worldStep: Double = 1.8) -> CGPath {
+        let rawPts = sampleCenterline(of: stroke, worldStep: worldStep)
+        let path = CGMutablePath()
+        guard let first = rawPts.first else { return path }
+
+        var pts: [SampledPoint] = [first]
+        pts.reserveCapacity(rawPts.count)
+        for p in rawPts.dropFirst() {
+            let last = pts[pts.count - 1]
+            if hypot(p.x - last.x, p.y - last.y) >= 0.35 {
+                pts.append(p)
+            }
+        }
+        if pts.count == 1 {
+            let r = max(0.35, first.radius)
+            path.addEllipse(in: CGRect(x: first.x - r, y: first.y - r, width: r * 2, height: r * 2))
+            return path
+        }
+
+        var runRanges: [Range<Int>] = []
+        var runStart = 0
+        if pts.count >= 3 {
+            for i in 1..<(pts.count - 1) {
+                let a = SIMD2<Double>(pts[i - 1].x, pts[i - 1].y)
+                let b = SIMD2<Double>(pts[i].x, pts[i].y)
+                let c = SIMD2<Double>(pts[i + 1].x, pts[i + 1].y)
+                let v1 = simd_normalize(b - a)
+                let v2 = simd_normalize(c - b)
+                if simd_dot(v1, v2) < -0.55 {
+                    runRanges.append(runStart..<(i + 1))
+                    runStart = i
+                }
+            }
+        }
+        runRanges.append(runStart..<pts.count)
+
+        for range in runRanges {
+            let count = range.count
+            if count < 2 { continue }
+            var leftPts: [CGPoint] = []
+            var rightPts: [CGPoint] = []
+            leftPts.reserveCapacity(count)
+            rightPts.reserveCapacity(count)
+
+            for idx in range {
+                let cur = pts[idx]
+                let c = SIMD2<Double>(cur.x, cur.y)
+                let dir: SIMD2<Double>
+                if idx == range.lowerBound {
+                    let nxt = SIMD2<Double>(pts[idx + 1].x, pts[idx + 1].y)
+                    dir = simd_normalize(nxt - c)
+                } else if idx == range.upperBound - 1 {
+                    let prv = SIMD2<Double>(pts[idx - 1].x, pts[idx - 1].y)
+                    dir = simd_normalize(c - prv)
+                } else {
+                    let prv = SIMD2<Double>(pts[idx - 1].x, pts[idx - 1].y)
+                    let nxt = SIMD2<Double>(pts[idx + 1].x, pts[idx + 1].y)
+                    let d1 = simd_normalize(c - prv)
+                    let d2 = simd_normalize(nxt - c)
+                    let sum = d1 + d2
+                    dir = simd_length(sum) > 1e-4 ? simd_normalize(sum) : d2
+                }
+                let n = SIMD2<Double>(-dir.y, dir.x)
+                let r = max(0.35, cur.radius)
+                leftPts.append(CGPoint(x: c.x + n.x * r, y: c.y + n.y * r))
+                rightPts.append(CGPoint(x: c.x - n.x * r, y: c.y - n.y * r))
+            }
+
+            let startPt = pts[range.lowerBound]
+            let endPt = pts[range.upperBound - 1]
+            let startDir = simd_normalize(
+                SIMD2<Double>(pts[range.lowerBound + 1].x - startPt.x, pts[range.lowerBound + 1].y - startPt.y)
+            )
+            let endDir = simd_normalize(
+                SIMD2<Double>(endPt.x - pts[range.upperBound - 2].x, endPt.y - pts[range.upperBound - 2].y)
+            )
+
+            path.move(to: leftPts[0])
+            for lp in leftPts.dropFirst() {
+                path.addLine(to: lp)
+            }
+            let endAngleLeft = atan2(endDir.x, -endDir.y)
+            path.addArc(
+                center: CGPoint(x: endPt.x, y: endPt.y),
+                radius: CGFloat(max(0.35, endPt.radius)),
+                startAngle: CGFloat(endAngleLeft),
+                endAngle: CGFloat(endAngleLeft - .pi),
+                clockwise: true
+            )
+            for rp in rightPts.reversed().dropFirst() {
+                path.addLine(to: rp)
+            }
+            let startAngleRight = atan2(-startDir.x, startDir.y)
+            path.addArc(
+                center: CGPoint(x: startPt.x, y: startPt.y),
+                radius: CGFloat(max(0.35, startPt.radius)),
+                startAngle: CGFloat(startAngleRight),
+                endAngle: CGFloat(startAngleRight - .pi),
+                clockwise: true
+            )
+            path.closeSubpath()
+        }
+        return path
+    }
+
+    /// Backwards-compatible filled stroke contour API (now uses fast single-contour ribbon — 50–500× faster than overlapping disks!).
+    public static func buildRibbonPath(of stroke: InkStroke, worldStep: Double = 1.8) -> CGPath {
+        buildCleanVariableRibbonPath(of: stroke, worldStep: max(1.2, worldStep))
     }
 
     public static func strokeIntersectsSegment(

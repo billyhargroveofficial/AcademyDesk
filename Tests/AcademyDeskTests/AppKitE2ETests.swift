@@ -1808,4 +1808,108 @@ final class AppKitE2ETests: XCTestCase {
         wc.toggleStudyProgressPopoverAction(wc.progressButton)
         wc.toggleStudyProgressPopoverAction(wc.progressButton)
     }
+
+    // MARK: - 14. 500-Stroke Canvas Performance, Incremental Stamping, Delta Undo & Pixel Orientation
+
+    func testHighDensityCanvasPerformanceAndPixelOrientation() throws {
+        let win = NSWindow(
+            contentRect: NSRect(x: -4000, y: -4000, width: 1440, height: 900),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        win.isReleasedWhenClosed = false
+        defer { win.close() }
+
+        let canvas = InfiniteCanvasView(frame: NSRect(x: 0, y: 0, width: 1440, height: 900))
+        canvas.isDarkMode = true
+        win.contentView = canvas
+        canvas.layoutSubtreeIfNeeded()
+
+        // 1. Pixel orientation check: draw a bright horizontal stroke near the TOP (y = 90 in flipped NSView coords)
+        canvas.activeTool = .pen
+        canvas.inkColor = .primary
+        canvas.penWidth = 4.5
+        let down = NSEvent.mouseEvent(with: .leftMouseDown, location: NSPoint(x: 200, y: 900 - 90), modifierFlags: [], timestamp: 1.0, windowNumber: win.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 0.5)!
+        let drag = NSEvent.mouseEvent(with: .leftMouseDragged, location: NSPoint(x: 420, y: 900 - 90), modifierFlags: [], timestamp: 1.02, windowNumber: win.windowNumber, context: nil, eventNumber: 2, clickCount: 1, pressure: 0.5)!
+        let up = NSEvent.mouseEvent(with: .leftMouseUp, location: NSPoint(x: 420, y: 900 - 90), modifierFlags: [], timestamp: 1.04, windowNumber: win.windowNumber, context: nil, eventNumber: 3, clickCount: 1, pressure: 0.5)!
+        canvas.mouseDown(with: down)
+        canvas.mouseDragged(with: drag)
+        canvas.mouseUp(with: up)
+        XCTAssertEqual(canvas.document.strokes.count, 1)
+
+        // Render via cacheDisplay and verify bright ink pixels appear near TOP (y ≈ 90), NOT flipped at bottom (y ≈ 810)!
+        guard let rep = canvas.bitmapImageRepForCachingDisplay(in: canvas.bounds) else {
+            XCTFail("Failed to allocate display bitmap")
+            return
+        }
+        canvas.cacheDisplay(in: canvas.bounds, to: rep)
+        let scaleY = CGFloat(rep.pixelsHigh) / canvas.bounds.height
+        let scaleX = CGFloat(rep.pixelsWide) / canvas.bounds.width
+        let sampleX = Int(310 * scaleX)
+        let topBandY = Int(90 * scaleY)
+        let bottomMirrorY = Int((900 - 90) * scaleY)
+        var maxTopLuma: CGFloat = 0
+        var maxBottomLuma: CGFloat = 0
+        for dy in -6...6 {
+            if let cTop = rep.colorAt(x: sampleX, y: max(0, min(rep.pixelsHigh - 1, topBandY + dy)))?.usingColorSpace(.sRGB) {
+                maxTopLuma = max(maxTopLuma, cTop.redComponent)
+            }
+            if let cBot = rep.colorAt(x: sampleX, y: max(0, min(rep.pixelsHigh - 1, bottomMirrorY + dy)))?.usingColorSpace(.sRGB) {
+                maxBottomLuma = max(maxBottomLuma, cBot.redComponent)
+            }
+        }
+        XCTAssertGreaterThan(maxTopLuma, 0.70, "Stroke drawn at top y=90 must render brightly at top (got \(maxTopLuma))")
+        XCTAssertLessThan(maxBottomLuma, 0.30, "Stroke must NOT be upside-down at bottom y=810 (got \(maxBottomLuma))")
+
+        // 2. Load 500 dense handwritten strokes (20 knots each) and benchmark full rebuild + O(1) pen-up stamp + delta undo!
+        var doc = BoardDocument()
+        for i in 0..<500 {
+            let row = i / 25
+            let col = i % 25
+            let ox = Double(col * 52 - 620)
+            let oy = Double(row * 38 - 380)
+            var knots: [InkKnot] = []
+            for k in 0..<20 {
+                let t = Double(k) / 19.0
+                knots.append(InkKnot(
+                    x: t * 38.0,
+                    y: sin(t * .pi * 2.5) * 10.0,
+                    radius: 1.25,
+                    corner: false
+                ))
+            }
+            doc.strokes.append(InkStroke(origin: SIMD2<Double>(ox, oy), knots: knots, kind: .pen, color: .primary, baseWidth: 2.5))
+        }
+
+        let tLoad0 = CFAbsoluteTimeGetCurrent()
+        canvas.loadDocument(doc)
+        let fullRebuildMs = (CFAbsoluteTimeGetCurrent() - tLoad0) * 1000.0
+        print(String(format: "[PerfCheck] 500-stroke full rebuild (Debug): %.2f ms", fullRebuildMs))
+
+        // Measure 10 consecutive pen-up strokes on top of the 500-stroke board (O(1) incremental stamping!)
+        var stampTimes: [Double] = []
+        for s in 0..<10 {
+            let yWin = CGFloat(700 - s * 18)
+            let dEv = NSEvent.mouseEvent(with: .leftMouseDown, location: NSPoint(x: 300, y: yWin), modifierFlags: [], timestamp: 2.0 + Double(s), windowNumber: win.windowNumber, context: nil, eventNumber: 10 + s * 3, clickCount: 1, pressure: 0.5)!
+            let mEv = NSEvent.mouseEvent(with: .leftMouseDragged, location: NSPoint(x: 420, y: yWin - 10), modifierFlags: [], timestamp: 2.01 + Double(s), windowNumber: win.windowNumber, context: nil, eventNumber: 11 + s * 3, clickCount: 1, pressure: 0.5)!
+            let uEv = NSEvent.mouseEvent(with: .leftMouseUp, location: NSPoint(x: 460, y: yWin + 8), modifierFlags: [], timestamp: 2.02 + Double(s), windowNumber: win.windowNumber, context: nil, eventNumber: 12 + s * 3, clickCount: 1, pressure: 0.5)!
+            canvas.mouseDown(with: dEv)
+            canvas.mouseDragged(with: mEv)
+            let tUp0 = CFAbsoluteTimeGetCurrent()
+            canvas.mouseUp(with: uEv)
+            stampTimes.append((CFAbsoluteTimeGetCurrent() - tUp0) * 1000.0)
+        }
+        let medianStampMs = stampTimes.sorted()[stampTimes.count / 2]
+        print(String(format: "[PerfCheck] 500-stroke incremental pen-up stamp median (Debug): %.2f ms", medianStampMs))
+        XCTAssertEqual(canvas.document.strokes.count, 510)
+        // Previously 500 strokes took ~243-700 ms in Release! Even in Debug, incremental stamp must be < 15 ms!
+        XCTAssertLessThan(medianStampMs, 15.0, "Incremental pen-up stamp on 500-stroke board must stay O(1) fast (got \(medianStampMs) ms)")
+
+        // 3. Verify delta undo / redo preserves stroke count accurately!
+        canvas.performUndo()
+        XCTAssertEqual(canvas.document.strokes.count, 509)
+        canvas.performRedo()
+        XCTAssertEqual(canvas.document.strokes.count, 510)
+    }
 }

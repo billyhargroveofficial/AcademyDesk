@@ -1573,8 +1573,16 @@ final class CanvasWorkspaceViewController: NSViewController {
         redoBtn?.alphaValue = cv.canRedoCanvas ? 1.0 : 0.35
     }
 
+    private var lastZoomPercentDisplayed: Int?
+    private var lastZoomDarkDisplayed: Bool?
+
     private func updateZoomReadout(_ zoom: Double) {
         let pct = Int(round(zoom * 100))
+        if lastZoomPercentDisplayed == pct && lastZoomDarkDisplayed == settings.isDarkMode {
+            return
+        }
+        lastZoomPercentDisplayed = pct
+        lastZoomDarkDisplayed = settings.isDarkMode
         let text = "\(pct)% ▾"
         let fg = settings.isDarkMode
             ? NSColor(srgbRed: 0.93, green: 0.93, blue: 0.95, alpha: 1)
@@ -1698,32 +1706,89 @@ final class CanvasWorkspaceViewController: NSViewController {
         syncDockState()
     }
 
-    // MARK: - Bound Per-Session Saving (With Explicit Error Propagation on Done)
+    // MARK: - Bound Per-Session Saving (Zero-Stall Async Autosave + Explicit Strict Flush on Done/Close)
+
+    private let autosaveQueue = DispatchQueue(label: "local.billy.academydesk.autosave", qos: .utility)
+    private var lessonSaveRevision: UInt64 = 0
+    private var formulasSaveRevision: UInt64 = 0
 
     private func scheduleSave(isFormulas: Bool) {
         guard !isLoadingBoard else { return }
         if isFormulas {
             formulasDirty = true
+            formulasSaveRevision &+= 1
+            let targetRev = formulasSaveRevision
             formulasSaveWork?.cancel()
             let item = DispatchWorkItem { [weak self] in
-                guard let self else { return }
-                try? self.saveSessionStrict(isFormulas: true)
+                self?.dispatchAsyncAutosave(isFormulas: true, expectedRevision: targetRev)
             }
             formulasSaveWork = item
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: item)
         } else {
             lessonDirty = true
+            lessonSaveRevision &+= 1
+            let targetRev = lessonSaveRevision
             lessonSaveWork?.cancel()
             let item = DispatchWorkItem { [weak self] in
-                guard let self else { return }
-                try? self.saveSessionStrict(isFormulas: false)
+                self?.dispatchAsyncAutosave(isFormulas: false, expectedRevision: targetRev)
             }
             lessonSaveWork = item
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: item)
         }
     }
 
+    private func dispatchAsyncAutosave(isFormulas: Bool, expectedRevision: UInt64) {
+        let canvas = isFormulas ? formulasCanvasView : lessonCanvasView
+        // Never contend with an active in-progress stroke: politely defer 400ms!
+        if canvas?.isActivelyInteracting == true {
+            let item = DispatchWorkItem { [weak self] in
+                self?.dispatchAsyncAutosave(isFormulas: isFormulas, expectedRevision: expectedRevision)
+            }
+            if isFormulas {
+                formulasSaveWork = item
+            } else {
+                lessonSaveWork = item
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: item)
+            return
+        }
+
+        let isDirty = isFormulas ? formulasDirty : lessonDirty
+        let currentRev = isFormulas ? formulasSaveRevision : lessonSaveRevision
+        let entryURL = isFormulas ? formulaEntry?.url : activeLessonEntry?.url
+        guard isDirty, currentRev == expectedRevision, let url = entryURL, let doc = canvas?.document else {
+            return
+        }
+        // Keep simulated error hooks firing only on explicit strict saves
+        if (isFormulas && debugFailNextFormulaSave) || (!isFormulas && debugFailNextLessonSave) {
+            return
+        }
+
+        let storeRef = self.store!
+        autosaveQueue.async { [weak self] in
+            do {
+                try storeRef.saveDocument(doc, to: url)
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if isFormulas {
+                        if self.formulasSaveRevision == expectedRevision && self.formulaEntry?.url == url {
+                            self.formulasDirty = false
+                        }
+                    } else {
+                        if self.lessonSaveRevision == expectedRevision && self.activeLessonEntry?.url == url {
+                            self.lessonDirty = false
+                        }
+                    }
+                }
+            } catch {
+                // Keep dirty flag set so next autosave or strict flush retries and reports error!
+            }
+        }
+    }
+
     private func saveSessionStrict(isFormulas: Bool) throws {
+        // Drain any in-flight background write first so files never race!
+        autosaveQueue.sync {}
         if isFormulas {
             guard formulasDirty, let entry = formulaEntry else { return }
             if debugFailNextFormulaSave {

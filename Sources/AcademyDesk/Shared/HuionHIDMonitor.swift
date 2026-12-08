@@ -18,6 +18,9 @@ final class HuionHIDMonitor {
     private(set) var snapshot = HuionPenSnapshot()
     private var listeners: [UUID: (HuionPenSnapshot) -> Void] = [:]
     private var manager: IOHIDManager?
+    /// Filtered directly inside the main-runloop HID callback so steady 250Hz hover/draw packets
+    /// never spawn 250 redundant MainActor Tasks per second when button/contact flags haven't changed!
+    private nonisolated(unsafe) var lastRawFlags: UInt8 = 0xFF
 
     private init() {
         start()
@@ -52,11 +55,14 @@ final class HuionHIDMonitor {
             guard reportID == 8, length == 12, bytes[0] == 8 else { return }
             let flags = bytes[1]
             guard (flags & 0xf0) == 0x80 || flags == 0 else { return }
-            let inRange = (flags & 0x80) != 0
-            let tip = (flags & 0x01) != 0
-            let lower = (flags & 0x02) != 0
-            let upper = (flags & 0x04) != 0
             let monitor = Unmanaged<HuionHIDMonitor>.fromOpaque(ctx).takeUnretainedValue()
+            let masked = flags & 0x87
+            if masked == monitor.lastRawFlags { return }
+            monitor.lastRawFlags = masked
+            let inRange = (masked & 0x80) != 0
+            let tip = (masked & 0x01) != 0
+            let lower = (masked & 0x02) != 0
+            let upper = (masked & 0x04) != 0
             Task { @MainActor in
                 monitor.update(inRange: inRange, tip: tip, lower: lower, upper: upper)
             }
@@ -96,6 +102,7 @@ final class HuionHIDMonitor {
     }
 
     private func resetDevice() {
+        lastRawFlags = 0xFF
         snapshot = HuionPenSnapshot()
         for handler in listeners.values {
             handler(snapshot)
