@@ -64,6 +64,7 @@ final class AcademyWebViewController: NSViewController {
 
     var onOpenSettingsRequested: (() -> Void)?
     var onTitleOrNavChanged: (() -> Void)?
+    var onStudyProgressUpdated: ((StudyProgressSnapshot) -> Void)?
     var onRequestNewTab: ((URL?, WKWebViewConfiguration?) -> AcademyWebViewController?)?
     var onRequestCloseTab: ((AcademyWebViewController) -> Void)?
 
@@ -393,6 +394,15 @@ final class AcademyWebViewController: NSViewController {
                 }
             }
             onTitleOrNavChanged?()
+            return (["ok": true], nil)
+
+        case "studyProgress":
+            if let payload = body["data"] as? [String: Any],
+               let parsed = StudyProgressSnapshot.fromPayload(payload) {
+                let merged = settings.studyProgress?.merging(with: parsed) ?? parsed
+                settings.studyProgress = merged
+                onStudyProgressUpdated?(merged)
+            }
             return (["ok": true], nil)
 
         case "invalidate":

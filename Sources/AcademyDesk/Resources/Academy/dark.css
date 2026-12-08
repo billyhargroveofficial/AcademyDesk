@@ -271,6 +271,20 @@ html.mat-dark .mat-keep .mat-keep {
     box-sizing: border-box !important;
   }
 
+  /* Всплывающие карточки прогресса/глав на узком /learn — якорятся рядом с наведённой карточкой */
+  html[data-ad-narrow][data-ad-page="learn"] [data-ad-learn-popup="1"] {
+    position: fixed !important;
+    left: var(--ad-popup-left, 8px) !important;
+    top: var(--ad-popup-top, 64px) !important;
+    right: auto !important;
+    bottom: auto !important;
+    max-width: calc(100vw - 16px) !important;
+    max-height: var(--ad-popup-max-h, 68vh) !important;
+    overflow-y: auto !important;
+    box-sizing: border-box !important;
+    z-index: 9999 !important;
+  }
+
   /* Резиновая верхняя полоса прогресса задачи (< [===][  ][  ] > ✕) */
   html[data-ad-narrow] [data-ad-progress-row="1"] {
     display: flex !important;

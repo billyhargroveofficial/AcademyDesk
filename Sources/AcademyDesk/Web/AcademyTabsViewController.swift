@@ -36,6 +36,7 @@ final class AcademyTabsViewController: NSViewController {
 
     var onOpenSettingsRequested: (() -> Void)?
     var onActiveTabStateChanged: (() -> Void)?
+    var onStudyProgressUpdated: ((StudyProgressSnapshot) -> Void)?
     var onPinTabToRightRequested: ((AcademyWebViewController) -> Void)?
     /// Returns true if a tab is currently pinned on the right side (allows swapping even when left has 1 tab).
     var hasRightPinnedTab: () -> Bool = { false }
@@ -428,6 +429,9 @@ final class AcademyTabsViewController: NSViewController {
         vc.onTitleOrNavChanged = { [weak self] in
             self?.rebuildTabBar()
             self?.syncActiveTabMetadata()
+        }
+        vc.onStudyProgressUpdated = { [weak self] snap in
+            self?.onStudyProgressUpdated?(snap)
         }
         vc.onRequestNewTab = { [weak self] targetURL, cfg in
             self?.openNewTab(url: targetURL, configuration: cfg, select: true)

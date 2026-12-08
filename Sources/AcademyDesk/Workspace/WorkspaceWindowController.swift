@@ -2,6 +2,67 @@ import AcademyDeskCore
 import AppKit
 import SwiftUI
 
+/// Compact 14×14 circular progress ring for the top Liquid Glass Daily Progress pill.
+@MainActor
+private final class ProgressRingBadgeView: NSView {
+    private let trackLayer = CAShapeLayer()
+    private let arcLayer = CAShapeLayer()
+
+    override var intrinsicContentSize: NSSize { NSSize(width: 14, height: 14) }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.clear.cgColor
+
+        let center = CGPoint(x: 7, y: 7)
+        let path = CGMutablePath()
+        // AppKit non-flipped layer: +pi/2 is 12 o'clock, clockwise = true sweeps rightward around the top!
+        path.addArc(center: center, radius: 5.5, startAngle: .pi / 2, endAngle: .pi / 2 - .pi * 2, clockwise: true)
+
+        trackLayer.path = path
+        trackLayer.fillColor = NSColor.clear.cgColor
+        trackLayer.lineWidth = 2.0
+        layer?.addSublayer(trackLayer)
+
+        arcLayer.path = path
+        arcLayer.fillColor = NSColor.clear.cgColor
+        arcLayer.lineWidth = 2.1
+        arcLayer.lineCap = .round
+        arcLayer.strokeEnd = 0
+        layer?.addSublayer(arcLayer)
+
+        NSLayoutConstraint.activate([
+            widthAnchor.constraint(equalToConstant: 14),
+            heightAnchor.constraint(equalToConstant: 14)
+        ])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func configure(progress: Double, goalReached: Bool, isDark: Bool, animated: Bool) {
+        let clamped = CGFloat(max(0.0, min(1.0, progress)))
+        trackLayer.strokeColor = (isDark ? NSColor.white.withAlphaComponent(0.18) : NSColor.black.withAlphaComponent(0.14)).cgColor
+        arcLayer.strokeColor = (goalReached ? NSColor.systemGreen : NSColor.controlAccentColor).cgColor
+        let shouldAnimate = animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if shouldAnimate {
+            CATransaction.begin()
+            CATransaction.setAnimationDuration(0.28)
+            CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
+            arcLayer.strokeEnd = clamped
+            CATransaction.commit()
+        } else {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            arcLayer.strokeEnd = clamped
+            CATransaction.commit()
+        }
+    }
+}
+
 /// Root container view that notifies the controller on layout/resize so all floating islands
 /// clamp cleanly while preserving a >=260 pt middle drawing corridor!
 @MainActor
@@ -89,10 +150,12 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
 
     // Unified Floating Top Liquid Glass Capsules (height = 30, cornerRadius = 15)
     private(set) var topLeftGlassPill: NSView!
+    private(set) var topProgressGlassPill: NSView!
     private(set) var topToolsGlassPill: NSView!
     private(set) var topBoardGlassPill: NSView!
     private var topLeftTopConstraint: NSLayoutConstraint!
     private var topLeftLeadingConstraint: NSLayoutConstraint!
+    private var topProgressTopConstraint: NSLayoutConstraint!
     private var topBoardTopConstraint: NSLayoutConstraint!
     private var topToolsTopConstraint: NSLayoutConstraint!
     private var topNormalRightPillsConstraints: [NSLayoutConstraint] = []
@@ -104,6 +167,9 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
     private var enButton: GlassPillButton!
     private var darkButton: NSButton!
     private var keyButton: NSButton!
+    private var progressRingView: ProgressRingBadgeView!
+    private(set) var progressButton: GlassPillButton!
+    private var progressPopover: NSPopover?
     private var aiButton: GlassPillButton!
     private var calcButton: GlassPillButton!
     private var snipButton: GlassPillButton!
@@ -199,6 +265,7 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
 
         // 2. Unified Floating Top Liquid Glass Control Pills (dead-level with macOS traffic lights!)
         buildTopLeftGlassPill(in: rv)
+        buildTopProgressGlassPill(in: rv)
         buildTopRightGlassPills(in: rv)
 
         window.contentViewController = vc
@@ -210,6 +277,7 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
         updateBoardLibraryButtonUI()
         updateWebNavUI()
         updateCalcButtonUI()
+        updateStudyProgressUI(animated: false)
     }
 
     private func buildFloatingIslands(in root: NSView, parentVC: NSViewController) {
@@ -223,6 +291,9 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
             self.lastActiveWebTab = self.academyTabsVC.activeTab
             self.updateWebNavUI()
             self.updateLangSegmentUI()
+        }
+        academyTabsVC.onStudyProgressUpdated = { [weak self] _ in
+            self?.updateStudyProgressUI(animated: true)
         }
         academyTabsVC.onPinTabToRightRequested = { [weak self] tab in
             self?.pinTabToRight(tab)
@@ -552,6 +623,7 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
         let (topOffset, leadingAfterZoom) = computeTrafficLightMetrics()
         topLeftTopConstraint?.constant = topOffset
         topLeftLeadingConstraint?.constant = leadingAfterZoom
+        topProgressTopConstraint?.constant = topOffset
         topBoardTopConstraint?.constant = topOffset
         topToolsTopConstraint?.constant = topOffset
 
@@ -658,6 +730,7 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
         aiButton?.title = compactTop ? "" : " AI"
         calcButton?.title = compactTop ? "" : " Калькулятор"
         snipButton?.title = compactTop ? "" : " Фрагмент"
+        topProgressGlassPill?.isHidden = W < 910
     }
 
     // MARK: - Unified Floating Top Liquid Glass Capsules (height = 30, cornerRadius = 15)
@@ -784,6 +857,115 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
         updateLangSegmentUI()
         updateDarkButtonUI()
         updateKeyButtonUI()
+    }
+
+    private func buildTopProgressGlassPill(in root: NSView) {
+        let ring = ProgressRingBadgeView()
+        ring.translatesAutoresizingMaskIntoConstraints = false
+        progressRingView = ring
+
+        let btn = GlassPillButton()
+        btn.horizontalPadding = 8
+        btn.isBordered = false
+        btn.wantsLayer = true
+        btn.layer?.cornerRadius = 13
+        btn.layer?.cornerCurve = .continuous
+        btn.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold)
+        btn.title = "Прогресс"
+        btn.toolTip = "Прогресс за сегодня и сводка курса Math Academy (парсится со страницы /learn без лишних запросов)"
+        btn.target = self
+        btn.action = #selector(toggleStudyProgressPopoverAction(_:))
+        btn.translatesAutoresizingMaskIntoConstraints = false
+        btn.heightAnchor.constraint(equalToConstant: 26).isActive = true
+        progressButton = btn
+
+        let stack = NSStackView(views: [ring, btn])
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.spacing = 4
+        stack.translatesAutoresizingMaskIntoConstraints = false
+
+        topProgressGlassPill = GlassChromeFactory.makeCapsule(
+            containing: stack,
+            height: 30,
+            verticalPad: 2,
+            leadingPad: 8,
+            trailingPad: 4,
+            interactive: true
+        )
+        root.addSubview(topProgressGlassPill)
+
+        topProgressTopConstraint = topProgressGlassPill.topAnchor.constraint(equalTo: root.topAnchor, constant: 4)
+        NSLayoutConstraint.activate([
+            topProgressTopConstraint,
+            topProgressGlassPill.leadingAnchor.constraint(equalTo: topLeftGlassPill.trailingAnchor, constant: 8),
+            topProgressGlassPill.heightAnchor.constraint(equalToConstant: 30)
+        ])
+    }
+
+    func updateStudyProgressUI(animated: Bool) {
+        let snap = settings.studyProgress
+        let title = snap?.compactPillTitle ?? "Прогресс"
+        let isGoalDone = snap?.isDailyGoalReached ?? false
+        let fg: NSColor
+        if isGoalDone {
+            fg = .systemGreen
+        } else if snap?.hasAnyData == true {
+            fg = settings.isDarkMode ? .white : NSColor(srgbRed: 0.12, green: 0.13, blue: 0.15, alpha: 1)
+        } else {
+            fg = .secondaryLabelColor
+        }
+        progressButton?.attributedTitle = NSAttributedString(
+            string: title,
+            attributes: [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold),
+                .foregroundColor: fg
+            ]
+        )
+        progressRingView?.configure(
+            progress: snap?.ringProgress ?? 0,
+            goalReached: isGoalDone,
+            isDark: settings.isDarkMode,
+            animated: animated
+        )
+        // Live-refresh open popover if user is currently inspecting it
+        if let pop = progressPopover, pop.isShown,
+           let host = pop.contentViewController as? NSHostingController<StudyProgressPopoverView> {
+            host.rootView = makeStudyProgressPopoverView()
+        }
+    }
+
+    private func makeStudyProgressPopoverView() -> StudyProgressPopoverView {
+        StudyProgressPopoverView(
+            snapshot: settings.studyProgress,
+            isDarkMode: settings.isDarkMode,
+            onOpenLearn: { [weak self] in
+                guard let self else { return }
+                self.progressPopover?.close()
+                self.progressPopover = nil
+                self.academyTabsVC.activeTab?.goHome()
+            }
+        )
+    }
+
+    @objc func toggleStudyProgressPopoverAction(_ sender: NSButton) {
+        if let pop = progressPopover, pop.isShown {
+            pop.close()
+            progressPopover = nil
+            return
+        }
+        libraryPopover?.close()
+        libraryPopover = nil
+
+        let pop = NSPopover()
+        pop.behavior = .transient
+        pop.animates = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let host = NSHostingController(rootView: makeStudyProgressPopoverView())
+        pop.contentViewController = host
+        let anchorView = topProgressGlassPill ?? sender
+        let anchorRect = anchorView.convert(anchorView.bounds, to: self.rootView)
+        pop.show(relativeTo: anchorRect, of: self.rootView, preferredEdge: .minY)
+        progressPopover = pop
     }
 
     private func buildTopRightGlassPills(in root: NSView) {
@@ -1177,6 +1359,7 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
         updateKeyButtonUI()
         updateCalcButtonUI()
         updateBoardLibraryButtonUI()
+        updateStudyProgressUI(animated: false)
     }
 
     @objc private func toggleCalculatorButtonAction() {
@@ -1338,6 +1521,8 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate {
             libraryPopover = nil
             return
         }
+        progressPopover?.close()
+        progressPopover = nil
         boardVC.refreshEntriesList()
 
         let pop = NSPopover()

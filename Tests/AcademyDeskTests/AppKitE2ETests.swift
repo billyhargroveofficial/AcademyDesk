@@ -1426,22 +1426,21 @@ final class AppKitE2ETests: XCTestCase {
         let canvas = wc.boardVC.lessonCanvasView!
         let openPt = NSPoint(x: win.frame.width * 0.65, y: win.frame.height * 0.5)
 
-        // 1. Pen cursor (colored nib) changes with color & width and is cached
+        // 1. Pen cursor (clean monochrome Freeform 45° pencil with tip hotSpot)
         canvas.activeTool = .pen
         canvas.inkColor = .primary
         canvas.penWidth = 2.5
         let penPrimary = canvas.desiredCanvasCursor(windowPoint: openPt)
         XCTAssertTrue(penPrimary === canvas.desiredCanvasCursor(windowPoint: openPt), "Pen cursor must be cached")
-        XCTAssertFalse(penPrimary === NSCursor.crosshair, "Pen must use Freeform nib cursor, not generic crosshair")
+        XCTAssertFalse(penPrimary === NSCursor.crosshair, "Pen must use Freeform pencil cursor, not generic crosshair")
+        XCTAssertEqual(penPrimary.hotSpot, NSPoint(x: 4, y: 28), "Pencil hotspot must sit exactly on the graphite tip")
         XCTAssertEqual(penPrimary.image.representations.count, 2, "Custom cursor must carry 2x + 1x representations")
 
+        // Monochrome Freeform pencil does not tint by color or width
         canvas.inkColor = .blue
-        let penBlue = canvas.desiredCanvasCursor(windowPoint: openPt)
-        XCTAssertFalse(penBlue === penPrimary, "Changing inkColor must produce a distinct pen cursor")
-
         canvas.penWidth = 4.5
         let penBlueBold = canvas.desiredCanvasCursor(windowPoint: openPt)
-        XCTAssertFalse(penBlueBold === penBlue, "Changing penWidth must produce a distinct pen cursor")
+        XCTAssertTrue(penBlueBold === penPrimary, "Freeform pencil cursor stays clean monochrome across ink colors/widths")
 
         // 2. Highlighter cursor (tilted translucent chisel)
         canvas.activeTool = .highlighter
@@ -1478,9 +1477,7 @@ final class AppKitE2ETests: XCTestCase {
         if let previewPath = ProcessInfo.processInfo.environment["ACADEMYDESK_EXPORT_CURSOR_PREVIEW"],
            !previewPath.isEmpty {
             let entries: [(String, NSCursor)] = [
-                ("Pen 1.5", CanvasCursorFactory.penCursor(color: .primary, penWidth: 1.5, zoom: 1.0, isDark: true)),
-                ("Pen 2.5 Blue", CanvasCursorFactory.penCursor(color: .blue, penWidth: 2.5, zoom: 1.0, isDark: true)),
-                ("Pen 4.5 Coral", CanvasCursorFactory.penCursor(color: .coral, penWidth: 4.5, zoom: 1.0, isDark: true)),
+                ("Pencil", CanvasCursorFactory.penCursor(color: .primary, penWidth: 2.5, zoom: 1.0, isDark: true)),
                 ("HL Yellow", CanvasCursorFactory.highlighterCursor(color: .primary, zoom: 1.0, isDark: true)),
                 ("HL Green", CanvasCursorFactory.highlighterCursor(color: .green, zoom: 1.0, isDark: true)),
                 ("Eraser Obj", CanvasCursorFactory.eraserCursor(kind: .object, isDark: true)),
@@ -1645,5 +1642,170 @@ final class AppKitE2ETests: XCTestCase {
         _ = try await wv.evaluateJavaScript("window.__adSmoothWheel(200, 420, 0, 220);")
         let winY = try await waitForScrollValue("window.scrollY", targetMin: 185.0)
         XCTAssertGreaterThan(winY, 180.0, "Document window must smoothly scroll to target (got \(winY))")
+    }
+
+    // MARK: - 13. Passive /learn Progress DOM Parser, Native Pill + Popover & Hover Popup Re-Anchoring
+
+    func testLearnProgressDOMParserAndNativeProgressPill() async throws {
+        let (wsCache, wsCacheDir) = try makeTestCache()
+        defer { try? FileManager.default.removeItem(at: wsCacheDir) }
+
+        let settings = AppSettings.makeForTesting()
+        let wc = WorkspaceWindowController(settings: settings, cache: wsCache)
+        guard let wsWin = wc.window else {
+            XCTFail("Missing workspace window")
+            return
+        }
+        defer { wsWin.close() }
+        wsWin.setFrame(NSRect(x: -5000, y: -5000, width: 1440, height: 860), display: true)
+        wsWin.layoutIfNeeded()
+
+        // 1. Live WKWebView running dark.css + dark.js on realistic MathAcademy /learn HTML (zero network calls!)
+        let darkCSS = AcademyResources.readText("dark.css")
+        let darkJS = AcademyResources.readText("dark.js")
+        let cfg = WKWebViewConfiguration()
+        let testWV = WKWebView(frame: NSRect(x: 0, y: 0, width: 420, height: 780), configuration: cfg)
+        let hostWin = NSWindow(
+            contentRect: NSRect(x: -5000, y: -5000, width: 420, height: 780),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        hostWin.isReleasedWhenClosed = false
+        hostWin.contentView = testWV
+        hostWin.orderFront(nil)
+        defer { hostWin.close() }
+
+        let learnHTML = """
+        <!doctype html>
+        <html>
+        <head><style>
+          body { margin: 0; background: #1a1a1a; color: #ddd; font-family: -apple-system, sans-serif; }
+          #incompleteTasks { height: 420px; }
+          #courseFrame { padding: 14px; border: 1px solid #333; margin-top: 16px; }
+          #progressPopup { position: absolute; top: 48px; left: 20px; width: 320px; height: 180px; background: #222; box-shadow: 0 8px 24px rgba(0,0,0,0.5); z-index: 50; display: none; }
+          #outlinePopup { display: none; }
+        </style></head>
+        <body>
+          <div id="container">
+            <div id="incompleteTasks"><div class="taskUnlocked">Обзор — 4 XP</div></div>
+            <div id="sidebar">
+              <div id="courseFrame" class="sidebarFrame">
+                <div id="courseHeader">
+                  <div>МАТЕМАТИКА ДЛЯ МАШИННОГО ОБУЧЕНИЯ</div>
+                  <div class="pct">8%</div>
+                </div>
+                <div id="estimatedCompletion">Ожидаемое завершение — конец марта</div>
+              </div>
+              <div id="xpFrame" class="sidebarFrame">
+                <div>Сегодня: 45 / 50 XP</div>
+                <div>ВСЕГО ЗАРАБОТАНО 4415 XP</div>
+                <div>7 дней подряд</div>
+              </div>
+            </div>
+            <div id="completedTasks">
+              <div class="completedTasksDate">Сегодня</div>
+              <div class="taskCompleted">Теорема косинусов 20 XP</div>
+              <div class="taskCompleted">Суммы квадратов 25 XP</div>
+              <div class="completedTasksDate">Вчера</div>
+              <div class="taskCompleted">Старый урок 15 XP</div>
+            </div>
+          </div>
+          <div id="progressPopup">
+            <table>
+              <tr><td>Прогресс</td><td>8% выполнено</td></tr>
+              <tr><td>Осталось</td><td>6737 XP</td></tr>
+              <tr><td>Дата начала</td><td>26 окт. 2026 г.</td></tr>
+              <tr><td>Дата окончания</td><td>-</td></tr>
+              <tr><td>Всего</td><td>4415 XP</td></tr>
+              <tr><td>Темп</td><td>89 XP/день</td></tr>
+            </table>
+          </div>
+          <div id="outlinePopup">
+            <div class="relRow"><span>МАТЕМАТИЧЕСКИЕ ОСНОВЫ II</span><span>76%</span></div>
+            <div class="relRow"><span>МАТЕМАТИЧЕСКИЕ ОСНОВЫ III</span><span>32%</span></div>
+            <div class="chapRow">
+              <div>1. Теория множеств (25 тем)</div>
+              <div style="width:200px;"><div style="width:40%;"></div></div>
+            </div>
+            <div class="chapRow">
+              <div>2. Логика (19 тем)</div>
+              <div style="width:200px;"><div style="width:65%;"></div></div>
+            </div>
+          </div>
+        </body>
+        </html>
+        """
+        testWV.loadHTMLString(learnHTML, baseURL: URL(string: "https://mathacademy.com/learn")!)
+        for _ in 0..<40 {
+            if let ready = try? await testWV.evaluateJavaScript("document.readyState === 'complete' && Boolean(document.getElementById('courseFrame'))") as? Bool, ready {
+                break
+            }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+
+        let escapedCSS = darkCSS
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "`", with: "\\`")
+            .replacingOccurrences(of: "${", with: "\\${")
+        _ = try await testWV.evaluateJavaScript("""
+        const s = document.createElement('style'); s.textContent = `\(escapedCSS)`; document.head.appendChild(s);
+        window.__adInitialDark = true;
+        """)
+        _ = try await testWV.evaluateJavaScript(darkJS)
+        try await Task.sleep(nanoseconds: 80_000_000)
+
+        let rawPayload = try await testWV.evaluateJavaScript("window.__adParseProgress && window.__adParseProgress()") as? [String: Any]
+        XCTAssertNotNil(rawPayload, "Passive /learn DOM parser must extract progress snapshot")
+        let snap = StudyProgressSnapshot.fromPayload(rawPayload ?? [:])
+        XCTAssertNotNil(snap)
+        XCTAssertEqual(snap?.todayXP, 45)
+        XCTAssertEqual(snap?.dailyGoalXP, 50)
+        XCTAssertEqual(snap?.todayTasksCount, 2)
+        XCTAssertEqual(snap?.streakDays, 7)
+        XCTAssertEqual(snap?.courseName, "Математика для машинного обучения")
+        XCTAssertEqual(snap?.coursePercent, 8)
+        XCTAssertEqual(snap?.remainingXP, 6737)
+        XCTAssertEqual(snap?.totalXP, 4415)
+        XCTAssertEqual(snap?.paceText, "89 XP/день")
+        XCTAssertEqual(snap?.estimatedCompletionText, "конец марта")
+        XCTAssertEqual(snap?.relatedCourses.count, 2)
+        XCTAssertEqual(snap?.chapters.count, 2)
+        XCTAssertEqual(snap?.chapters.first?.progress ?? 0, 0.4, accuracy: 0.01)
+
+        // 2. Verify narrow /learn hover popup re-anchors next to hovered #courseFrame instead of staying at desktop top=48px!
+        _ = try await testWV.evaluateJavaScript("""
+        (() => {
+          const cf = document.getElementById('courseFrame');
+          cf.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+          document.getElementById('progressPopup').style.display = 'block';
+          window.__adReflow && window.__adReflow();
+        })();
+        """)
+        try await Task.sleep(nanoseconds: 60_000_000)
+        let popupMetrics = try await testWV.evaluateJavaScript("""
+        (() => {
+          const p = document.getElementById('progressPopup').getBoundingClientRect();
+          const c = document.getElementById('courseFrame').getBoundingClientRect();
+          return {
+            marked: document.getElementById('progressPopup').getAttribute('data-ad-learn-popup') || '',
+            popupBottom: p.bottom,
+            popupTop: p.top,
+            cardTop: c.top
+          };
+        })()
+        """) as! [String: Any]
+        XCTAssertEqual(popupMetrics["marked"] as? String, "1", "Narrow /learn hover popup must be re-anchored")
+        let popupBottom = (popupMetrics["popupBottom"] as! NSNumber).doubleValue
+        let cardTop = (popupMetrics["cardTop"] as! NSNumber).doubleValue
+        XCTAssertLessThan(abs(cardTop - popupBottom), 36.0, "Re-anchored popup must sit right above hovered #courseFrame, not 400px higher!")
+
+        // 3. Verify native top Liquid Glass progress pill updates & opens popover cleanly!
+        settings.studyProgress = snap
+        wc.updateStudyProgressUI(animated: false)
+        XCTAssertEqual(wc.progressButton.attributedTitle.string, "45 / 50 XP")
+        XCTAssertFalse(wc.topProgressGlassPill.isHidden)
+        wc.toggleStudyProgressPopoverAction(wc.progressButton)
+        wc.toggleStudyProgressPopoverAction(wc.progressButton)
     }
 }

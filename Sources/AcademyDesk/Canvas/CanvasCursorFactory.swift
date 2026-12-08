@@ -6,7 +6,7 @@ import AppKit
 @MainActor
 enum CanvasCursorFactory {
     enum Spec: Hashable {
-        case pen(color: InkColorID, diameter: Int, isDark: Bool)
+        case pen
         case highlighter(color: InkColorID, length: Int, isDark: Bool)
         case eraser(kind: EraserKind, diameter: Int, isDark: Bool)
         case lasso
@@ -21,10 +21,7 @@ enum CanvasCursorFactory {
     }
 
     static func penCursor(color: InkColorID, penWidth: Double, zoom: Double, isDark: Bool) -> NSCursor {
-        let zoomFactor = max(0.72, min(1.45, sqrt(max(0.1, zoom))))
-        let raw = penWidth * 1.85 * zoomFactor + 5.2
-        let diameter = max(8, min(20, Int(raw.rounded())))
-        return cursor(for: .pen(color: color, diameter: diameter, isDark: isDark))
+        cursor(for: .pen)
     }
 
     static func highlighterCursor(color: InkColorID, zoom: Double, isDark: Bool) -> NSCursor {
@@ -65,12 +62,13 @@ enum CanvasCursorFactory {
 
     private static func makeCursor(for spec: Spec) -> NSCursor {
         switch spec {
-        case .pen(let color, let diameter, let isDark):
+        case .pen:
             let side: CGFloat = 32
+            let tipPoint = NSPoint(x: 4, y: 28)
             let image = renderMultiScaleImage(size: NSSize(width: side, height: side)) { ctx in
-                drawPenNib(in: ctx, side: side, color: color, diameter: CGFloat(diameter), isDark: isDark)
+                drawFreeformPencil(in: ctx, tipPoint: tipPoint)
             }
-            return NSCursor(image: image, hotSpot: NSPoint(x: side * 0.5, y: side * 0.5))
+            return NSCursor(image: image, hotSpot: tipPoint)
 
         case .highlighter(let color, let length, let isDark):
             let side: CGFloat = 36
@@ -141,45 +139,88 @@ enum CanvasCursorFactory {
         return image
     }
 
-    // MARK: - Pen Nib (Freeform Colored Dot + Universal Double Rim)
+    // MARK: - Pen Pencil (Clean Monochrome Apple Freeform 45° Pencil, Exact Tip HotSpot)
 
-    private static func drawPenNib(
+    private static func drawFreeformPencil(
         in ctx: CGContext,
-        side: CGFloat,
-        color: InkColorID,
-        diameter: CGFloat,
-        isDark: Bool
+        tipPoint: NSPoint
     ) {
-        let center = CGPoint(x: side * 0.5, y: side * 0.5)
-        let r = diameter * 0.5
-        let coreRect = CGRect(x: center.x - r, y: center.y - r, width: diameter, height: diameter)
-        let inkNS = InkColorPalette.nsColor(color, dark: isDark, isHighlighter: false)
+        // Coordinate system rotated -45° around tipPoint (4, 28) so +X goes UP-RIGHT along the pencil barrel.
+        // Clean, crisp monochrome macOS Freeform pencil silhouette (no distracting ink-color tint!).
+        let halfW: CGFloat = 2.65
+        let coneEnd: CGFloat = 6.4
+        let capStart: CGFloat = 19.6
+        let capEnd: CGFloat = 22.8
+        let tipEnd: CGFloat = 2.4
 
-        // Subtle drop shadow for depth over any background
+        let silhouette = CGMutablePath()
+        silhouette.move(to: CGPoint(x: 0, y: 0))
+        silhouette.addLine(to: CGPoint(x: coneEnd, y: -halfW))
+        silhouette.addLine(to: CGPoint(x: capEnd - 1.1, y: -halfW))
+        silhouette.addQuadCurve(to: CGPoint(x: capEnd, y: -halfW + 1.1), control: CGPoint(x: capEnd, y: -halfW))
+        silhouette.addLine(to: CGPoint(x: capEnd, y: halfW - 1.1))
+        silhouette.addQuadCurve(to: CGPoint(x: capEnd - 1.1, y: halfW), control: CGPoint(x: capEnd, y: halfW))
+        silhouette.addLine(to: CGPoint(x: coneEnd, y: halfW))
+        silhouette.closeSubpath()
+
         ctx.saveGState()
-        ctx.setShadow(offset: CGSize(width: 0, height: -0.8), blur: 1.8, color: NSColor.black.withAlphaComponent(0.38).cgColor)
-        ctx.setFillColor(NSColor.white.withAlphaComponent(0.95).cgColor)
-        ctx.fillEllipse(in: coreRect.insetBy(dx: -1.4, dy: -1.4))
+        ctx.translateBy(x: tipPoint.x, y: tipPoint.y)
+        ctx.rotate(by: -.pi / 4.0)
+
+        // 1. Soft macOS cursor shadow + crisp white outer halo (identical to native macOS cursors)
+        ctx.saveGState()
+        ctx.setShadow(offset: CGSize(width: 0, height: -0.9), blur: 1.7, color: NSColor.black.withAlphaComponent(0.38).cgColor)
+        ctx.addPath(silhouette)
+        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.98).cgColor)
+        ctx.setLineWidth(2.6)
+        ctx.setLineJoin(.round)
+        ctx.strokePath()
         ctx.restoreGState()
 
-        // Outer dark contrast rim (keeps white halo visible on white paper/screenshots)
-        ctx.setStrokeColor(NSColor.black.withAlphaComponent(0.55).cgColor)
-        ctx.setLineWidth(0.9)
-        ctx.strokeEllipse(in: coreRect.insetBy(dx: -1.65, dy: -1.65))
+        // Hairline dark outer edge so the white halo stays razor-sharp on bright white paper
+        ctx.addPath(silhouette)
+        ctx.setStrokeColor(NSColor.black.withAlphaComponent(0.32).cgColor)
+        ctx.setLineWidth(3.0)
+        ctx.setLineJoin(.round)
+        ctx.strokePath()
 
-        // Crisp white halo ring
-        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.96).cgColor)
-        ctx.setLineWidth(1.3)
-        ctx.strokeEllipse(in: coreRect.insetBy(dx: -0.65, dy: -0.65))
+        ctx.addPath(silhouette)
+        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.98).cgColor)
+        ctx.setLineWidth(2.2)
+        ctx.setLineJoin(.round)
+        ctx.strokePath()
 
-        // Active ink color fill
-        ctx.setFillColor(inkNS.cgColor)
-        ctx.fillEllipse(in: coreRect)
+        // 2. Monochrome layered Freeform pencil interior
+        ctx.saveGState()
+        ctx.addPath(silhouette)
+        ctx.clip()
 
-        // Subtle inner edge ring so very light colors (e.g. primary white in dark mode) separate from the white halo
-        ctx.setStrokeColor(NSColor.black.withAlphaComponent(0.22).cgColor)
-        ctx.setLineWidth(0.6)
-        ctx.strokeEllipse(in: coreRect.insetBy(dx: 0.3, dy: 0.3))
+        // Clean light-gray/white sharpened cone (contrasts clearly with the dark graphite tip & barrel)
+        ctx.setFillColor(NSColor(srgbRed: 0.95, green: 0.95, blue: 0.96, alpha: 1.0).cgColor)
+        ctx.fill(CGRect(x: 0, y: -halfW, width: coneEnd + 0.4, height: halfW * 2))
+
+        // Crisp black graphite point right at hotSpot (0, 0)
+        ctx.setFillColor(NSColor(srgbRed: 0.08, green: 0.09, blue: 0.11, alpha: 1.0).cgColor)
+        ctx.fill(CGRect(x: 0, y: -halfW, width: tipEnd, height: halfW * 2))
+
+        // Solid sleek black-charcoal pencil barrel
+        ctx.setFillColor(NSColor(srgbRed: 0.10, green: 0.11, blue: 0.13, alpha: 1.0).cgColor)
+        ctx.fill(CGRect(x: coneEnd, y: -halfW, width: capEnd - coneEnd + 1, height: halfW * 2))
+
+        // Crisp white collar line near the eraser end (signature Freeform / macOS pencil detail)
+        ctx.setFillColor(NSColor.white.withAlphaComponent(0.92).cgColor)
+        ctx.fill(CGRect(x: capStart - 0.6, y: -halfW, width: 1.25, height: halfW * 2))
+
+        ctx.restoreGState()
+
+        // 3. Crisp dark outline framing the sharpened cone cleanly
+        ctx.addPath(silhouette)
+        ctx.setStrokeColor(NSColor(srgbRed: 0.08, green: 0.09, blue: 0.11, alpha: 0.92).cgColor)
+        ctx.setLineWidth(0.95)
+        ctx.setLineJoin(.round)
+        ctx.strokePath()
+
+        ctx.restoreGState()
     }
 
     // MARK: - Highlighter Nib (Freeform 45° Tilted Translucent Chisel Tip)

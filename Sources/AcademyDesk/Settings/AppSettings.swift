@@ -180,6 +180,15 @@ public final class AppSettings {
     public var translationError: String = ""
     public var currentLessonTitle: String = "MathAcademy"
     public var cachedTranslationsCount: Int = 0
+    public var studyProgress: StudyProgressSnapshot? {
+        didSet {
+            if let snap = studyProgress, let data = try? JSONEncoder().encode(snap) {
+                defaults.set(data, forKey: "ad.studyProgress")
+            } else {
+                defaults.removeObject(forKey: "ad.studyProgress")
+            }
+        }
+    }
 
     public static func makeForTesting(boardsFolderURL: URL? = nil) -> AppSettings {
         let suiteName = "local.billy.academydesk.tests.\(UUID().uuidString)"
@@ -299,6 +308,17 @@ public final class AppSettings {
         } else {
             let savedFolder = defaults.string(forKey: "ad.boardsFolderPath") ?? ""
             self.boardsFolderPath = savedFolder.isEmpty ? BoardLibraryStore.defaultRootURL().path : savedFolder
+        }
+
+        if let progressData = defaults.data(forKey: "ad.studyProgress"),
+           var saved = try? JSONDecoder().decode(StudyProgressSnapshot.self, from: progressData) {
+            if !Calendar.current.isDateInToday(saved.updatedAt) {
+                saved.todayXP = nil
+                saved.todayTasksCount = nil
+            }
+            self.studyProgress = saved
+        } else {
+            self.studyProgress = nil
         }
 
         self.hasDeepSeekKey = loadKeychain ? (KeychainStore.loadDeepSeekKey() != nil) : false
