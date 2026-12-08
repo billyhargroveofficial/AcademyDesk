@@ -1644,6 +1644,133 @@ final class AppKitE2ETests: XCTestCase {
         XCTAssertGreaterThan(winY, 180.0, "Document window must smoothly scroll to target (got \(winY))")
     }
 
+    func testWebSmoothScrollBottomRecoveryBodyScrollerAndDeltaCaps() async throws {
+        // 1. Verify discrete mouse wheel delta scaling compresses accelerated bursts and caps per-event impulse
+        if let cgBurst = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: -20, wheel2: 0, wheel3: 0),
+           let nsBurst = NSEvent(cgEvent: cgBurst) {
+            let (_, burstDY) = WebSmoothScroll.discreteWheelDOMDeltas(from: nsBurst)
+            XCTAssertGreaterThan(burstDY, 100.0)
+            XCTAssertLessThanOrEqual(burstDY, 180.5, "Accelerated discrete wheel burst must be capped <= 180px per event (got \(burstDY))")
+        }
+        if let cgTick = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: -1, wheel2: 0, wheel3: 0),
+           let nsTick = NSEvent(cgEvent: cgTick) {
+            let (_, tickDY) = WebSmoothScroll.discreteWheelDOMDeltas(from: nsTick)
+            XCTAssertGreaterThanOrEqual(tickDY, 24.0)
+            XCTAssertLessThanOrEqual(tickDY, 45.0, "Single discrete wheel notch should move ~34px (got \(tickDY))")
+        }
+
+        let darkCSS = AcademyResources.readText("dark.css")
+
+        // 2. MathAcademy-style dark lesson page (html.mat-dark + overflow-x: clip + fixed header + bottom spacer):
+        //    Scroll ALL THE WAY DOWN to the bottom, then smoothly scroll BACK UP to top without ever sticking!
+        let cfg1 = WKWebViewConfiguration()
+        WebSmoothScroll.install(into: cfg1.userContentController)
+        let wv1 = WKWebView(frame: NSRect(x: 0, y: 0, width: 460, height: 780), configuration: cfg1)
+        let win1 = NSWindow(
+            contentRect: NSRect(x: -5000, y: -5000, width: 460, height: 780),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        win1.isReleasedWhenClosed = false
+        win1.contentView = wv1
+        win1.orderFront(nil)
+        defer { win1.close() }
+
+        let lessonHTML = """
+        <!doctype html>
+        <html class="mat-dark" data-ad-page="task">
+        <head><style>
+        \(darkCSS)
+        body { margin: 0; }
+        #header { position: fixed; top: 0; left: 0; right: 0; height: 48px; background: #222; z-index: 50; }
+        #wrap { padding-top: 60px; height: 2200px; }
+        </style></head>
+        <body><div id="header">Progress</div><div id="wrap">Lesson content</div></body>
+        </html>
+        """
+        wv1.loadHTMLString(lessonHTML, baseURL: URL(string: "https://mathacademy.com/tasks/12345")!)
+        for _ in 0..<40 {
+            if let ready = try? await wv1.evaluateJavaScript("document.readyState === 'complete' && Boolean(window.__adSmoothWheel)") as? Bool, ready {
+                break
+            }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+
+        func waitForCondition(_ wv: WKWebView, expr: String, check: (Double) -> Bool) async throws -> Double {
+            var latest = 0.0
+            for _ in 0..<60 {
+                latest = (try await wv.evaluateJavaScript(expr) as! NSNumber).doubleValue
+                if check(latest) { return latest }
+                try await Task.sleep(nanoseconds: 40_000_000)
+            }
+            return latest
+        }
+
+        // Scroll down in bursts all the way to the very bottom
+        var bottomY = 0.0
+        for _ in 0..<4 {
+            _ = try await wv1.evaluateJavaScript("window.__adSmoothWheel(200, 400, 0, 600);")
+            bottomY = try await waitForCondition(wv1, expr: "window.scrollY") { $0 >= bottomY + 350.0 || $0 >= 1400.0 }
+            if bottomY >= 1400.0 { break }
+        }
+        XCTAssertGreaterThan(bottomY, 1300.0, "Must reach bottom of MathAcademy lesson page (got \(bottomY))")
+
+        // Now scroll UP repeatedly and verify smooth recovery all the way back to top (0)!
+        var recoveredY = bottomY
+        for _ in 0..<5 {
+            _ = try await wv1.evaluateJavaScript("window.__adSmoothWheel(200, 400, 0, -600);")
+            let target = max(15.0, recoveredY - 350.0)
+            recoveredY = try await waitForCondition(wv1, expr: "window.scrollY") { $0 <= target }
+            if recoveredY <= 15.0 { break }
+        }
+        XCTAssertLessThan(recoveredY, 20.0, "Must recover all the way back to top when scrolling UP from bottom (got \(recoveredY))")
+
+        // 3. Independent document.body scroller (html, body { height: 100%; } body { overflow-y: auto; }):
+        //    Must scroll DOWN and cleanly BACK UP (previously locked at 0)!
+        let cfg2 = WKWebViewConfiguration()
+        WebSmoothScroll.install(into: cfg2.userContentController)
+        let wv2 = WKWebView(frame: NSRect(x: 0, y: 0, width: 460, height: 780), configuration: cfg2)
+        let win2 = NSWindow(
+            contentRect: NSRect(x: -5000, y: -5000, width: 460, height: 780),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        win2.isReleasedWhenClosed = false
+        win2.contentView = wv2
+        win2.orderFront(nil)
+        defer { win2.close() }
+
+        let bodyScrollHTML = """
+        <!doctype html>
+        <html class="mat-dark" data-ad-page="task">
+        <head><style>
+        \(darkCSS)
+        html, body { height: 100%; margin: 0; }
+        body { overflow-y: auto; }
+        #wrap { height: 2200px; }
+        </style></head>
+        <body><div id="wrap">Body scroll page</div></body>
+        </html>
+        """
+        wv2.loadHTMLString(bodyScrollHTML, baseURL: URL(string: "https://mathacademy.com/tasks/99999")!)
+        for _ in 0..<40 {
+            if let ready = try? await wv2.evaluateJavaScript("document.readyState === 'complete' && Boolean(window.__adSmoothWheel)") as? Bool, ready {
+                break
+            }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+
+        _ = try await wv2.evaluateJavaScript("window.__adSmoothWheel(200, 400, 0, 500);")
+        let bodyDownY = try await waitForCondition(wv2, expr: "document.body.scrollTop") { $0 >= 420.0 }
+        XCTAssertGreaterThan(bodyDownY, 420.0, "Independent document.body scroller must scroll DOWN cleanly (got \(bodyDownY))")
+
+        _ = try await wv2.evaluateJavaScript("window.__adSmoothWheel(200, 400, 0, -500);")
+        let bodyUpY = try await waitForCondition(wv2, expr: "document.body.scrollTop") { $0 <= 20.0 }
+        XCTAssertLessThan(bodyUpY, 20.0, "Independent document.body scroller must scroll BACK UP cleanly (got \(bodyUpY))")
+    }
+
     // MARK: - 13. Passive /learn Progress DOM Parser, Native Pill + Popover & Hover Popup Re-Anchoring
 
     func testLearnProgressDOMParserAndNativeProgressPill() async throws {

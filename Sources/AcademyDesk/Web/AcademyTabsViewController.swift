@@ -24,15 +24,19 @@ final class AcademyTabsViewController: NSViewController {
 
     // Native smooth pen/middle-mouse scroll state bound to ONE hit-tested WKWebView per gesture
     private var scrollEventMonitor: Any?
+    private var resignActiveObserver: NSObjectProtocol?
     private weak var scrollingWebView: WKWebView?
     private var pendingMiddleDownPt: CGPoint?
     private weak var pendingMiddleWebView: WKWebView?
     private var isDraggingWebScroll: Bool = false
+    private var isHuionWebDrag: Bool = false
     private var lastScrollWinPt: CGPoint?
     private var dragSamples: [(t: TimeInterval, x: Double, y: Double)] = []
     private var momentumTimer: Timer?
     private var momentumVX: Double = 0
     private var momentumVY: Double = 0
+    private var momentumStartTime: TimeInterval = 0
+    private var lastDiscreteWheelTime: TimeInterval = 0
 
     var onOpenSettingsRequested: (() -> Void)?
     var onActiveTabStateChanged: (() -> Void)?
@@ -58,6 +62,7 @@ final class AcademyTabsViewController: NSViewController {
 
     isolated deinit {
         if let m = scrollEventMonitor { NSEvent.removeMonitor(m) }
+        if let obs = resignActiveObserver { NotificationCenter.default.removeObserver(obs) }
         if let id = huionListenerID { huion.removeListener(id) }
         momentumTimer?.invalidate()
     }
@@ -154,11 +159,21 @@ final class AcademyTabsViewController: NSViewController {
                    let win = self.view.window {
                     let winPt = win.convertPoint(fromScreen: NSEvent.mouseLocation)
                     if let targetWV = self.topmostWebView(atWindowPoint: winPt) {
-                        self.beginWebDragScroll(on: targetWV, atWindowPoint: winPt)
+                        self.beginWebDragScroll(on: targetWV, atWindowPoint: winPt, isHuion: true)
                     }
                 }
-            } else if self.isDraggingWebScroll {
+            } else if self.isDraggingWebScroll && self.isHuionWebDrag {
                 self.endWebDragScroll(allowMomentum: true)
+            }
+        }
+
+        resignActiveObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.cancelAllWebDragAndMomentum()
             }
         }
 
@@ -212,9 +227,15 @@ final class AcademyTabsViewController: NSViewController {
         if event.modifierFlags.contains(.command) || event.modifierFlags.contains(.control) {
             return event
         }
+        // Any scrollWheel input immediately yields Huion/middle-mouse momentum so two scroll engines NEVER fight!
+        if momentumTimer != nil {
+            stopMomentum()
+        }
         // Trackpad / Magic Mouse / pixel-smooth driver: keep native macOS rubber-band & ProMotion momentum!
         if event.hasPreciseScrollingDeltas {
-            if event.phase == .began {
+            let now = ProcessInfo.processInfo.systemUptime
+            if event.phase == .began || (now - lastDiscreteWheelTime) < 1.0 {
+                lastDiscreteWheelTime = 0
                 WebSmoothScroll.cancelSmoothScroll(in: targetWV)
             }
             return event
@@ -230,7 +251,7 @@ final class AcademyTabsViewController: NSViewController {
         guard abs(domDX) > 0.01 || abs(domDY) > 0.01 else {
             return event
         }
-        stopMomentum()
+        lastDiscreteWheelTime = ProcessInfo.processInfo.systemUptime
         WebSmoothScroll.dispatchSmoothWheel(to: targetWV, windowPoint: winPt, domDX: domDX, domDY: domDY)
         return nil
     }
@@ -255,7 +276,7 @@ final class AcademyTabsViewController: NSViewController {
                 return nil
             }
             if huion.snapshot.hasValidReport && huion.snapshot.inRange && huion.snapshot.tipContact {
-                beginWebDragScroll(on: targetWV, atWindowPoint: winPt)
+                beginWebDragScroll(on: targetWV, atWindowPoint: winPt, isHuion: true)
                 return nil
             }
             // Regular mouse middle-down: wait for >4pt movement so plain middle-click on links opens in a new tab!
@@ -275,7 +296,7 @@ final class AcademyTabsViewController: NSViewController {
                     return nil
                 }
                 if let targetWV = topmostWebView(atWindowPoint: winPt) {
-                    beginWebDragScroll(on: targetWV, atWindowPoint: winPt)
+                    beginWebDragScroll(on: targetWV, atWindowPoint: winPt, isHuion: true)
                     return nil
                 }
                 return event
@@ -286,7 +307,7 @@ final class AcademyTabsViewController: NSViewController {
             }
             if let start = pendingMiddleDownPt, let targetWV = pendingMiddleWebView {
                 if hypot(winPt.x - start.x, winPt.y - start.y) > 4.0 {
-                    beginWebDragScroll(on: targetWV, atWindowPoint: start)
+                    beginWebDragScroll(on: targetWV, atWindowPoint: start, isHuion: false)
                     continueWebDragScroll(toWindowPoint: winPt)
                     pendingMiddleDownPt = nil
                     pendingMiddleWebView = nil
@@ -309,15 +330,38 @@ final class AcademyTabsViewController: NSViewController {
         }
     }
 
-    private func beginWebDragScroll(on webView: WKWebView, atWindowPoint winPt: CGPoint) {
+    private func cancelAllWebDragAndMomentum() {
+        pendingMiddleDownPt = nil
+        pendingMiddleWebView = nil
+        isDraggingWebScroll = false
+        isHuionWebDrag = false
+        lastScrollWinPt = nil
+        dragSamples.removeAll()
+        stopMomentum()
+    }
+
+    private func beginWebDragScroll(on webView: WKWebView, atWindowPoint winPt: CGPoint, isHuion: Bool) {
         stopMomentum()
         scrollingWebView = webView
         isDraggingWebScroll = true
+        isHuionWebDrag = isHuion
         lastScrollWinPt = winPt
         dragSamples = [(ProcessInfo.processInfo.systemUptime, Double(winPt.x), Double(winPt.y))]
     }
 
     private func continueWebDragScroll(toWindowPoint winPt: CGPoint) {
+        // Safety watchdogs: never allow a missed mouseUp outside window or dropped HID release to lock scroll!
+        if isHuionWebDrag {
+            guard huion.snapshot.lowerButton && huion.snapshot.tipContact else {
+                endWebDragScroll(allowMomentum: false)
+                return
+            }
+        } else {
+            guard (NSEvent.pressedMouseButtons & (1 << 2)) != 0 else {
+                endWebDragScroll(allowMomentum: false)
+                return
+            }
+        }
         guard let prev = lastScrollWinPt, let wv = scrollingWebView else {
             lastScrollWinPt = winPt
             return
@@ -338,7 +382,10 @@ final class AcademyTabsViewController: NSViewController {
 
     private func endWebDragScroll(allowMomentum: Bool) {
         isDraggingWebScroll = false
+        isHuionWebDrag = false
         lastScrollWinPt = nil
+        momentumTimer?.invalidate()
+        momentumTimer = nil
         guard allowMomentum,
               !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
               scrollingWebView != nil else {
@@ -348,14 +395,22 @@ final class AcademyTabsViewController: NSViewController {
 
         let now = ProcessInfo.processInfo.systemUptime
         let recent = dragSamples.filter { now - $0.t <= 0.085 }
-        guard let first = recent.first, let last = recent.last, (last.t - first.t) >= 0.01 else { return }
+        guard let first = recent.first, let last = recent.last, (last.t - first.t) >= 0.01 else {
+            scrollingWebView = nil
+            return
+        }
         let dt = last.t - first.t
-        let vx = -(last.x - first.x) / dt
-        let vy = (last.y - first.y) / dt
-        guard hypot(vx, vy) >= 260 else { return }
+        let rawVX = -(last.x - first.x) / dt
+        let rawVY = (last.y - first.y) / dt
+        guard hypot(rawVX, rawVY) >= 260 else {
+            scrollingWebView = nil
+            return
+        }
 
-        momentumVX = vx
-        momentumVY = vy
+        let maxVelocity = 2200.0
+        momentumVX = max(-maxVelocity, min(maxVelocity, rawVX))
+        momentumVY = max(-maxVelocity, min(maxVelocity, rawVY))
+        momentumStartTime = now
         momentumTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.stepMomentum()
@@ -364,14 +419,17 @@ final class AcademyTabsViewController: NSViewController {
     }
 
     private func stepMomentum() {
-        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+        let elapsed = ProcessInfo.processInfo.systemUptime - momentumStartTime
+        guard !isDraggingWebScroll,
+              elapsed <= 1.2,
+              !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
               let wv = scrollingWebView, !wv.isHiddenOrHasHiddenAncestor, wv.window != nil else {
             stopMomentum()
             return
         }
-        momentumVX *= 0.935
-        momentumVY *= 0.935
-        if hypot(momentumVX, momentumVY) < 25 {
+        momentumVX *= 0.92
+        momentumVY *= 0.92
+        if hypot(momentumVX, momentumVY) < 28 {
             stopMomentum()
             return
         }
