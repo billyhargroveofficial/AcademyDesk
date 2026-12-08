@@ -182,7 +182,7 @@ private struct CalcKeyButton: View {
                 .foregroundStyle(fg)
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
-                .frame(maxWidth: .infinity, minHeight: 26, maxHeight: 40)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background {
                     RoundedRectangle(cornerRadius: 14, style: .continuous)
                         .fill(bg)
@@ -210,9 +210,9 @@ private struct SpringKeyStyle: ButtonStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .scaleEffect(!reduceMotion && configuration.isPressed ? 0.95 : 1.0)
+            .scaleEffect(!reduceMotion && configuration.isPressed ? 0.97 : 1.0)
             .brightness(configuration.isPressed ? 0.06 : 0)
-            .animation(reduceMotion ? nil : .spring(response: 0.18, dampingFraction: 0.72), value: configuration.isPressed)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.10), value: configuration.isPressed)
     }
 }
 
@@ -242,39 +242,53 @@ struct CalculatorPanelView: View {
 
     private var palette: AppleCalcPalette { AppleCalcPalette(isDark: settings.isDarkMode) }
 
+    private func focusInput() {
+        isInputFocused = true
+        DispatchQueue.main.async {
+            isInputFocused = true
+        }
+    }
+
     var body: some View {
         GeometryReader { geo in
             let isNarrow = geo.size.width < 420
             let isCompactHeight = geo.size.height < 275
             let padH: CGFloat = geo.size.width > 560 ? 14 : 12
+            let padTop: CGFloat = settings.calculatorMode == .scientific ? (isCompactHeight ? 12 : 14) : 8
+            let padBottom: CGFloat = isCompactHeight ? 10 : 12
+            let displayHeight: CGFloat = (isCompactHeight ? 67 : 77)
+            let vSpacing: CGFloat = isCompactHeight ? 5 : 8
+            let gridAvailW = max(200, geo.size.width - padH * 2)
+            let gridAvailH = max(130, geo.size.height - padTop - padBottom - displayHeight - vSpacing)
 
-            VStack(spacing: isCompactHeight ? 5 : 8) {
+            VStack(spacing: vSpacing) {
                 seamlessDisplayArea(isNarrow: isNarrow, isCompactHeight: isCompactHeight)
+                    .frame(height: displayHeight)
 
                 if settings.calculatorMode == .scientific {
                     if isNarrow {
-                        narrowNumpadGrid(compact: isCompactHeight)
+                        narrowNumpadGrid(width: gridAvailW, height: gridAvailH, compact: isCompactHeight)
                     } else {
-                        fullEightColumnGrid(compact: isCompactHeight)
+                        fullEightColumnGrid(width: gridAvailW, height: gridAvailH, compact: isCompactHeight)
                     }
                 }
             }
             .padding(.horizontal, padH)
-            .padding(.top, settings.calculatorMode == .scientific ? (isCompactHeight ? 12 : 14) : 8)
-            .padding(.bottom, isCompactHeight ? 10 : 12)
+            .padding(.top, padTop)
+            .padding(.bottom, padBottom)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .background(palette.surface)
         }
         .onChange(of: vm.focusTrigger) { _, _ in
-            isInputFocused = true
+            focusInput()
         }
     }
 
-    // MARK: - Seamless Open Display (Zero Nested Boxes!)
+    // MARK: - Seamless Open Display (Locked Height, Full-Box Click-to-Focus!)
 
     private func seamlessDisplayArea(isNarrow: Bool, isCompactHeight: Bool) -> some View {
         VStack(spacing: 3) {
-            // Top quiet row: editable formula + compact utility controls
+            // Top quiet row: fixed 24 pt height, editable formula + compact utility controls
             HStack(spacing: 6) {
                 if isNarrow && settings.calculatorMode == .scientific {
                     Button {
@@ -303,17 +317,23 @@ struct CalculatorPanelView: View {
                     .textFieldStyle(.plain)
                     .font(.system(size: 13, weight: .regular, design: .monospaced))
                     .foregroundStyle(palette.primaryText)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                     .focused($isInputFocused)
                     .onSubmit { vm.commit() }
 
-                if !vm.expression.isEmpty {
-                    Button { vm.clear() } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 12))
-                            .foregroundStyle(palette.secondaryText)
-                    }
-                    .buttonStyle(.plain)
+                // Fixed-slot clear button (opacity toggle -> zero horizontal layout shift!)
+                Button {
+                    vm.clear()
+                    focusInput()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(palette.secondaryText)
+                        .frame(width: 16, height: 22)
                 }
+                .buttonStyle(.plain)
+                .opacity(vm.expression.isEmpty ? 0 : 1)
+                .allowsHitTesting(!vm.expression.isEmpty)
 
                 // Memory button (fixed overlay dot -> zero shift!)
                 Button { vm.showMemoryPopover.toggle() } label: {
@@ -386,13 +406,15 @@ struct CalculatorPanelView: View {
                 .buttonStyle(.plain)
                 .help("Скрыть калькулятор (⌃⌘K)")
             }
+            .frame(height: 24)
 
-            // Big right-aligned Apple-style numeric result readout
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
+            // Big right-aligned Apple-style numeric result readout — LOCKED exact height so keypad NEVER jumps!
+            HStack(alignment: .center, spacing: 6) {
                 Spacer(minLength: 4)
-                resultReadout(fontSize: isCompactHeight ? 23 : 27)
+                resultReadout(fontSize: isCompactHeight ? 22 : 25)
             }
-            .frame(minHeight: isCompactHeight ? 28 : 34)
+            .frame(maxWidth: .infinity)
+            .frame(height: isCompactHeight ? 32 : 38)
         }
         .padding(.horizontal, 8)
         .padding(.vertical, isCompactHeight ? 4 : 6)
@@ -400,6 +422,10 @@ struct CalculatorPanelView: View {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .fill(palette.displayVeil)
         )
+        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .onTapGesture {
+            focusInput()
+        }
     }
 
     @ViewBuilder
@@ -471,26 +497,33 @@ struct CalculatorPanelView: View {
                     .frame(width: 14)
             }
             .padding(.horizontal, isPrimary ? 10 : 8)
-            .padding(.vertical, isPrimary ? 3 : 2.5)
+            .padding(.vertical, 2)
             .modifier(GlassCapsuleModifier(isDark: settings.isDarkMode, isHighlighted: isCopied))
         }
         .buttonStyle(.plain)
         .help("Клик — скопировать \(text) (без потери фокуса в уроке)")
     }
 
-    // MARK: - Symmetrical 8-Column Keypad (4 Sci + 10pt Gap + 4 Numpad with Double-Wide 0)
+    // MARK: - Pixel-Locked 8-Column Keypad (Exact Equal Columns & Rows — Zero Jump on 2nd / Rad / Input!)
 
-    private func fullEightColumnGrid(compact: Bool) -> some View {
-        HStack(spacing: 10) {
-            scientificHalfGrid(spacing: compact ? 4 : 5)
-            numpadHalfGrid(spacing: compact ? 4 : 5)
+    private func fullEightColumnGrid(width: CGFloat, height: CGFloat, compact: Bool) -> some View {
+        let gap: CGFloat = 10
+        let halfW = max(90, (width - gap) * 0.5)
+        let rowSpacing: CGFloat = compact ? 4 : 5
+        let rowH = max(24, min(40, (height - rowSpacing * 4) / 5.0))
+        return HStack(spacing: gap) {
+            scientificHalfGrid(width: halfW, rowHeight: rowH, rowSpacing: rowSpacing)
+            numpadHalfGrid(width: halfW, rowHeight: rowH, rowSpacing: rowSpacing)
         }
+        .frame(width: width, height: rowH * 5 + rowSpacing * 4)
     }
 
-    private func scientificHalfGrid(spacing: CGFloat) -> some View {
+    private func scientificHalfGrid(width: CGFloat, rowHeight: CGFloat, rowSpacing: CGFloat) -> some View {
         let s = vm.isSecondLayer
-        return Grid(horizontalSpacing: 5, verticalSpacing: spacing) {
-            GridRow {
+        let hGap: CGFloat = 5
+        let colW = max(20, (width - hGap * 3) / 4.0)
+        return VStack(spacing: rowSpacing) {
+            HStack(spacing: hGap) {
                 CalcKeyButton(
                     title: "2nd",
                     bg: s ? palette.activeChipBg : palette.sciBg,
@@ -499,6 +532,7 @@ struct CalculatorPanelView: View {
                     isDark: settings.isDarkMode,
                     isActive: s
                 ) { vm.isSecondLayer.toggle() }
+                .frame(width: colW, height: rowHeight)
 
                 CalcKeyButton(
                     title: vm.angleMode.rawValue,
@@ -507,69 +541,84 @@ struct CalculatorPanelView: View {
                     font: .system(size: 12.5, weight: .semibold, design: .rounded),
                     isDark: settings.isDarkMode
                 ) { vm.angleMode = (vm.angleMode == .radians) ? .degrees : .radians }
+                .frame(width: colW, height: rowHeight)
 
                 sciKey(s ? "nCr" : "(", insert: s ? "nCr(" : "(")
+                    .frame(width: colW, height: rowHeight)
                 sciKey(s ? "nPr" : ")", insert: s ? "nPr(" : ")")
+                    .frame(width: colW, height: rowHeight)
             }
-            GridRow {
-                sciKey(s ? "asin" : "sin", insert: s ? "asin(" : "sin(")
-                sciKey(s ? "acos" : "cos", insert: s ? "acos(" : "cos(")
-                sciKey(s ? "atan" : "tan", insert: s ? "atan(" : "tan(")
-                sciKey(s ? "eˣ" : "xʸ", insert: s ? "exp(" : "^")
+            HStack(spacing: hGap) {
+                sciKey(s ? "asin" : "sin", insert: s ? "asin(" : "sin(").frame(width: colW, height: rowHeight)
+                sciKey(s ? "acos" : "cos", insert: s ? "acos(" : "cos(").frame(width: colW, height: rowHeight)
+                sciKey(s ? "atan" : "tan", insert: s ? "atan(" : "tan(").frame(width: colW, height: rowHeight)
+                sciKey(s ? "eˣ" : "xʸ", insert: s ? "exp(" : "^").frame(width: colW, height: rowHeight)
             }
-            GridRow {
-                sciKey(s ? "sinh" : "ln", insert: s ? "sinh(" : "ln(")
-                sciKey(s ? "log₂" : "log₁₀", insert: s ? "log2(" : "log10(")
-                sciKey(s ? "∛x" : "√x", insert: s ? "cbrt(" : "sqrt(")
-                sciKey(s ? "x³" : "x²", insert: s ? "^3" : "^2")
+            HStack(spacing: hGap) {
+                sciKey(s ? "sinh" : "ln", insert: s ? "sinh(" : "ln(").frame(width: colW, height: rowHeight)
+                sciKey(s ? "log₂" : "log₁₀", insert: s ? "log2(" : "log10(").frame(width: colW, height: rowHeight)
+                sciKey(s ? "∛x" : "√x", insert: s ? "cbrt(" : "sqrt(").frame(width: colW, height: rowHeight)
+                sciKey(s ? "x³" : "x²", insert: s ? "^3" : "^2").frame(width: colW, height: rowHeight)
             }
-            GridRow {
-                sciKey(s ? "cosh" : "π", insert: s ? "cosh(" : "pi")
-                sciKey(s ? "tanh" : "e", insert: s ? "tanh(" : "e")
-                sciKey(s ? "10ˣ" : "x!", insert: s ? "10^" : "!")
-                sciKey(s ? "EE" : "1/x", insert: s ? "e" : "1/(")
+            HStack(spacing: hGap) {
+                sciKey(s ? "cosh" : "π", insert: s ? "cosh(" : "pi").frame(width: colW, height: rowHeight)
+                sciKey(s ? "tanh" : "e", insert: s ? "tanh(" : "e").frame(width: colW, height: rowHeight)
+                sciKey(s ? "10ˣ" : "x!", insert: s ? "10^" : "!").frame(width: colW, height: rowHeight)
+                sciKey(s ? "EE" : "1/x", insert: s ? "e" : "1/(").frame(width: colW, height: rowHeight)
             }
-            GridRow {
-                sciKey("Ans", insert: "Ans")
-                sciKey(s ? "floor" : "%", insert: s ? "floor(" : "%")
-                sciKey(s ? "ceil" : "|x|", insert: s ? "ceil(" : "abs(")
-                sciKey(",", insert: ",")
-            }
-        }
-    }
-
-    private func numpadHalfGrid(spacing: CGFloat) -> some View {
-        Grid(horizontalSpacing: 5, verticalSpacing: spacing) {
-            GridRow {
-                utilKey("AC") { vm.clear() }
-                utilKey("⌫") { vm.backspace() }
-                utilKey("±") { vm.toggleSign() }
-                opKey("÷", insert: "/")
-            }
-            GridRow {
-                digitKey("7"); digitKey("8"); digitKey("9"); opKey("×", insert: "*")
-            }
-            GridRow {
-                digitKey("4"); digitKey("5"); digitKey("6"); opKey("−", insert: "-")
-            }
-            GridRow {
-                digitKey("1"); digitKey("2"); digitKey("3"); opKey("+", insert: "+")
-            }
-            GridRow {
-                digitKey("0")
-                    .gridCellColumns(2)
-                digitKey(".")
-                equalsKey
+            HStack(spacing: hGap) {
+                sciKey("Ans", insert: "Ans").frame(width: colW, height: rowHeight)
+                sciKey(s ? "floor" : "%", insert: s ? "floor(" : "%").frame(width: colW, height: rowHeight)
+                sciKey(s ? "ceil" : "|x|", insert: s ? "ceil(" : "abs(").frame(width: colW, height: rowHeight)
+                sciKey(",", insert: ",").frame(width: colW, height: rowHeight)
             }
         }
     }
 
-    private func narrowNumpadGrid(compact: Bool) -> some View {
-        numpadHalfGrid(spacing: compact ? 4 : 5)
+    private func numpadHalfGrid(width: CGFloat, rowHeight: CGFloat, rowSpacing: CGFloat) -> some View {
+        let hGap: CGFloat = 5
+        let colW = max(20, (width - hGap * 3) / 4.0)
+        return VStack(spacing: rowSpacing) {
+            HStack(spacing: hGap) {
+                utilKey("AC") { vm.clear() }.frame(width: colW, height: rowHeight)
+                utilKey("⌫") { vm.backspace() }.frame(width: colW, height: rowHeight)
+                utilKey("±") { vm.toggleSign() }.frame(width: colW, height: rowHeight)
+                opKey("÷", insert: "/").frame(width: colW, height: rowHeight)
+            }
+            HStack(spacing: hGap) {
+                digitKey("7").frame(width: colW, height: rowHeight)
+                digitKey("8").frame(width: colW, height: rowHeight)
+                digitKey("9").frame(width: colW, height: rowHeight)
+                opKey("×", insert: "*").frame(width: colW, height: rowHeight)
+            }
+            HStack(spacing: hGap) {
+                digitKey("4").frame(width: colW, height: rowHeight)
+                digitKey("5").frame(width: colW, height: rowHeight)
+                digitKey("6").frame(width: colW, height: rowHeight)
+                opKey("−", insert: "-").frame(width: colW, height: rowHeight)
+            }
+            HStack(spacing: hGap) {
+                digitKey("1").frame(width: colW, height: rowHeight)
+                digitKey("2").frame(width: colW, height: rowHeight)
+                digitKey("3").frame(width: colW, height: rowHeight)
+                opKey("+", insert: "+").frame(width: colW, height: rowHeight)
+            }
+            HStack(spacing: hGap) {
+                digitKey("0").frame(width: colW * 2 + hGap, height: rowHeight)
+                digitKey(".").frame(width: colW, height: rowHeight)
+                equalsKey.frame(width: colW, height: rowHeight)
+            }
+        }
+    }
+
+    private func narrowNumpadGrid(width: CGFloat, height: CGFloat, compact: Bool) -> some View {
+        let rowSpacing: CGFloat = compact ? 4 : 5
+        let rowH = max(24, min(40, (height - rowSpacing * 4) / 5.0))
+        return numpadHalfGrid(width: width, rowHeight: rowH, rowSpacing: rowSpacing)
     }
 
     private var narrowScientificPopover: some View {
-        scientificHalfGrid(spacing: 5)
+        scientificHalfGrid(width: 220, rowHeight: 34, rowSpacing: 5)
             .padding(10)
             .frame(width: 240)
             .background(palette.surface)
